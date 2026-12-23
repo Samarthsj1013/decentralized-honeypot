@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import hashlib
 import json
 import os
 import sys
@@ -45,6 +46,11 @@ def _save_cursor(path: Path, value: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def _prefix_sha256(path: Path, length: int) -> str:
+    with path.open("rb") as handle:
+        return hashlib.sha256(handle.read(length)).hexdigest()
+
+
 def _post_event(api_url: str, token: str, event: TelemetryIngestRequest) -> bool:
     api_url = _validated_api_url(api_url)
     request = urllib.request.Request(
@@ -66,15 +72,21 @@ def _post_event(api_url: str, token: str, event: TelemetryIngestRequest) -> bool
 
 
 def process_file(
-    log_path: Path, *, api_url: str, token: str, sensor_id: str, cursor_path: Path
+    log_path: Path, *, api_url: str, token: str, sensor_id: str, cursor_path: Path,
+    post_event=None,
 ) -> tuple[int, int]:
     """Forward new records and persist a restart-safe byte cursor."""
+    post = post_event or _post_event
     resolved = log_path.resolve()
+    size = resolved.stat().st_size
+    prefix_length = min(size, 4096)
     cursor: dict[str, Any] = {
         "path": str(resolved), "api_url": api_url.rstrip("/"),
         "sensor_id": sensor_id, "offset": 0, "format": None,
         "fields": None, "types": None, "separator": "\t",
         "unset_field": "-", "empty_field": "(empty)",
+        "prefix_length": prefix_length,
+        "prefix_sha256": _prefix_sha256(resolved, prefix_length),
     }
     if cursor_path.exists():
         try:
@@ -89,11 +101,20 @@ def process_file(
         ):
             raise ValueError("cursor belongs to a different log file, API, or sensor")
         cursor.update(stored)
+    try:
+        offset = int(cursor["offset"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("cursor offset is invalid") from None
+    if offset < 0 or offset > size:
+        raise ValueError("log is shorter than the saved cursor; use a new cursor after verifying rotation")
+    stored_prefix_length = cursor.get("prefix_length")
+    if type(stored_prefix_length) is not int or not 0 <= stored_prefix_length <= 4096:
+        raise ValueError("cursor log identity is invalid; inspect the cursor before continuing")
+    if cursor.get("prefix_sha256") != _prefix_sha256(resolved, stored_prefix_length):
+        raise ValueError("log identity changed; inspect rotation and use a new cursor")
     sent = duplicates = 0
     with resolved.open("r", encoding="utf-8", errors="strict", newline="") as handle:
-        if int(cursor["offset"]) > resolved.stat().st_size:
-            raise ValueError("log file is shorter than its saved cursor; use a new cursor for rotated logs")
-        handle.seek(int(cursor["offset"]))
+        handle.seek(offset)
         while True:
             line_start = handle.tell()
             line = handle.readline()
@@ -159,7 +180,7 @@ def process_file(
                 if len(parsed) != 1:
                     raise ValueError(f"could not parse Zeek record at byte {line_start}")
                 event = parsed[0]
-            created = _post_event(api_url, token, event)
+            created = post(api_url, token, event)
             sent += int(created)
             duplicates += int(not created)
             cursor["offset"] = line_end

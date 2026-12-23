@@ -1,4 +1,4 @@
-const configuredBase = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000/api/v1";
+const configuredBase = import.meta.env?.VITE_API_BASE_URL || "http://127.0.0.1:8000/api/v1";
 export const API_BASE_URL = configuredBase.replace(/\/+$/, "");
 let csrfToken = "";
 
@@ -6,6 +6,10 @@ export async function getAdminSession() {
   const result = await request("/auth/session");
   csrfToken = result.csrf_token;
   return result;
+}
+
+export function getPublicDemo() {
+  return request("/public-demo", { credentials: "omit" });
 }
 
 export async function loginAdmin(adminToken) {
@@ -25,11 +29,11 @@ export async function logoutAdmin() {
 
 async function request(path, options = {}) {
   let response;
-  const { skipCsrf = false, ...fetchOptions } = options;
+  const { skipCsrf = false, credentials = "include", ...fetchOptions } = options;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       ...fetchOptions,
-      credentials: "include",
+      credentials,
       headers: {
         Accept: "application/json",
         ...(options.body ? { "Content-Type": "application/json" } : {}),
@@ -81,6 +85,10 @@ export function getCowrieEvents(limit = 30) {
   return request(`/telemetry/cowrie/events?limit=${encodeURIComponent(limit)}`);
 }
 
+export function getTelemetrySensors() {
+  return request("/telemetry/sensors");
+}
+
 export function getIncidents({ limit = 20, offset = 0, status } = {}) {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (status) params.set("status", status);
@@ -125,6 +133,23 @@ export function approveDeceptionRecommendation(recommendationId) {
   return request(`/deception/recommendations/${encodeURIComponent(recommendationId)}/approve`, { method: "POST" });
 }
 
+export function activateSyntheticRecommendation(recommendationId) {
+  return request(`/deception/recommendations/${encodeURIComponent(recommendationId)}/activate`, { method: "POST" });
+}
+
+export function getSyntheticDeployments({ limit = 100 } = {}) {
+  return request(`/decoys/deployments?limit=${encodeURIComponent(limit)}`);
+}
+
+export function getActualServiceState(deployment) {
+  const state = deployment?.actual_service?.state;
+  return ["active", "stopped", "failed"].includes(state) ? state : "not reported";
+}
+
+export function rollbackSyntheticDeployment(deploymentId) {
+  return request(`/decoys/deployments/${encodeURIComponent(deploymentId)}/rollback`, { method: "POST" });
+}
+
 export function runExperiment(body) {
   return request("/experiments/run", { method: "POST", body: JSON.stringify(body) });
 }
@@ -157,15 +182,16 @@ export async function downloadExperimentReport(experimentId, format = "json") {
   setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 }
 
-export function openTelemetryStream({ onEvent, onAlert, onCowrie, onIncident, onStatus }) {
+export function dispatchTelemetryFrame(eventName, data, handlers) {
+  try {
+    const value = JSON.parse(data);
+    ({ event: handlers.onEvent, alert: handlers.onAlert, cowrie: handlers.onCowrie, incident: handlers.onIncident, profiles: handlers.onProfiles, sensor: handlers.onSensor })[eventName]?.(value);
+  } catch { /* Ignore malformed server frames. */ }
+}
+
+export function openTelemetryStream({ onEvent, onAlert, onCowrie, onIncident, onProfiles, onSensor, onStatus }) {
   let stopped = false;
   let controller;
-  const dispatch = (eventName, data) => {
-    try {
-      const value = JSON.parse(data);
-      ({ event: onEvent, alert: onAlert, cowrie: onCowrie, incident: onIncident })[eventName]?.(value);
-    } catch { /* Ignore malformed server frames. */ }
-  };
   const connect = async () => {
     while (!stopped) {
       controller = new AbortController();
@@ -187,7 +213,7 @@ export function openTelemetryStream({ onEvent, onAlert, onCowrie, onIncident, on
           buffer = lines.pop() || "";
           for (const line of lines) {
             if (!line) {
-              if (data.length) dispatch(eventName, data.join("\n"));
+              if (data.length) dispatchTelemetryFrame(eventName, data.join("\n"), { onEvent, onAlert, onCowrie, onIncident, onProfiles, onSensor });
               eventName = "message";
               data = [];
             } else if (line.startsWith("event:")) eventName = line.slice(6).trim();

@@ -8,3 +8,4 @@ pandas>=2.2,<4.0
 numpy>=1.26,<3.0
 joblib>=1.4,<2.0
 cryptography>=44.0
+psutil>=6.1,<8.0

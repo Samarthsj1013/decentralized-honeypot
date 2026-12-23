@@ -145,6 +145,88 @@ def test_api_failure_does_not_advance_cursor_and_retry_can_confirm_duplicate(tmp
     assert json.loads(cursor.read_text())["offset"] == log.stat().st_size
 
 
+def test_transient_forwarding_error_is_marked_retryable_without_cursor_advance(tmp_path):
+    from app.telemetry.cowrie_cli import ForwardingError
+
+    log = tmp_path / "retryable.jsonl"
+    cursor = tmp_path / "retryable.cursor.json"
+    log.write_bytes(records()[0] + b"\n")
+    summary = cowrie_cli.process_file(
+        log, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor,
+        post_event=lambda *_: (_ for _ in ()).throw(
+            ForwardingError("temporary collector failure", retryable=True)
+        ),
+    )
+    assert summary.retryable is True
+    assert summary.failed_offset == 0
+    assert summary.accepted == 0
+    assert summary.error == "temporary collector failure"
+    assert not cursor.exists()
+
+
+def test_permanent_forwarding_error_is_not_marked_retryable(tmp_path):
+    from app.telemetry.cowrie_cli import ForwardingError
+
+    log = tmp_path / "permanent.jsonl"
+    cursor = tmp_path / "permanent.cursor.json"
+    log.write_bytes(records()[0] + b"\n")
+    summary = cowrie_cli.process_file(
+        log, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor,
+        post_event=lambda *_: (_ for _ in ()).throw(
+            ForwardingError("collector rejected event", retryable=False)
+        ),
+    )
+    assert summary.retryable is False
+    assert summary.failed_offset == 0
+    assert not cursor.exists()
+
+
+def test_follow_mode_reports_totals_and_stops_cleanly_on_interrupt(tmp_path, monkeypatch, capsys):
+    from app.telemetry.cowrie_cli import CowrieRunSummary
+
+    log = tmp_path / "follow.jsonl"
+    log.write_text("", encoding="utf-8")
+    monkeypatch.setenv("HONEYPOT_TELEMETRY_INGEST_TOKEN", TOKEN)
+
+    def stop(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cowrie_cli, "process_file", lambda *_args, **_kwargs: CowrieRunSummary(accepted=2))
+    monkeypatch.setattr(cowrie_cli, "_post_sensor_heartbeat", lambda **_kwargs: True)
+    monkeypatch.setattr(cowrie_cli.time, "sleep", stop)
+    exit_code = cowrie_cli.main([
+        "--log-file", str(log), "--api-url", API, "--sensor-id", SENSOR,
+        "--cursor-file", str(tmp_path / "cursor.json"), "--follow",
+    ])
+
+    assert exit_code == 0
+    output = capsys.readouterr().out
+    assert '"accepted": 2' in output
+    assert '"sensor_heartbeat": "accepted"' in output
+    assert '"stopped": true' in output
+
+
+def test_start_at_end_skips_existing_records_then_resumes_new_lines(tmp_path):
+    log = tmp_path / "existing.jsonl"
+    log.write_bytes(records()[0] + b"\n")
+    cursor = tmp_path / "tail.cursor.json"
+    initial = cowrie_cli.process_file(
+        log, api_url=API, sensor_id=SENSOR, token=TOKEN,
+        cursor_path=cursor, start_at_end=True,
+        post_event=lambda *_: pytest.fail("pre-existing line must be skipped"),
+    )
+    assert initial.records_read == initial.accepted == 0
+    assert json.loads(cursor.read_text())["offset"] == log.stat().st_size
+
+    with log.open("ab") as handle:
+        handle.write(records()[1] + b"\n")
+    resumed = cowrie_cli.process_file(
+        log, api_url=API, sensor_id=SENSOR, token=TOKEN,
+        cursor_path=cursor, post_event=lambda *_: False,
+    )
+    assert resumed.records_read == resumed.accepted == 1
+
+
 def test_malformed_record_stops_before_advancing_and_dry_run_does_not_write_cursor(tmp_path):
     log = tmp_path / "cowrie.json"
     log.write_bytes(records()[0] + b"\n{bad-json}\n" + records()[1] + b"\n")

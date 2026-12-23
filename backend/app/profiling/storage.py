@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
+from uuid import uuid4
 
 from app.profiling.models import AttackerBehaviorProfile, DeceptionRecommendation
 
@@ -62,8 +64,67 @@ class SQLiteProfileStorage:
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_recommendation_status ON deception_recommendations(status, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS telemetry_profile_analysis (
+                run_id TEXT PRIMARY KEY,
+                event_ref TEXT NOT NULL,
+                state TEXT NOT NULL,
+                reason TEXT,
+                profiles_updated INTEGER NOT NULL,
+                recommendations_created INTEGER NOT NULL,
+                source_observations INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_telemetry_profile_analysis_created
+                ON telemetry_profile_analysis(created_at DESC);
         """)
         self._initialized = True
+
+    def record_telemetry_analysis(
+        self,
+        *,
+        event_ref: str,
+        state: str,
+        reason: str | None,
+        profiles_updated: int,
+        recommendations_created: int,
+        source_observations: int,
+    ) -> dict:
+        """Store a bounded status record without IPs, payloads, or full event IDs."""
+        if state not in {"skipped", "unavailable", "failed", "completed"}:
+            raise ValueError("Unsupported telemetry analysis state")
+        result = {
+            "run_id": "analysis-" + uuid4().hex,
+            "event_ref": event_ref[:24],
+            "state": state,
+            "reason": reason,
+            "profiles_updated": max(0, int(profiles_updated)),
+            "recommendations_created": max(0, int(recommendations_created)),
+            "source_observations": max(0, int(source_observations)),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with self._lock, self._connect() as connection:
+            self._initialize(connection)
+            connection.execute(
+                "INSERT INTO telemetry_profile_analysis VALUES(?,?,?,?,?,?,?,?)",
+                tuple(result.values()),
+            )
+            connection.execute(
+                "DELETE FROM telemetry_profile_analysis WHERE run_id NOT IN "
+                "(SELECT run_id FROM telemetry_profile_analysis ORDER BY created_at DESC LIMIT 100)"
+            )
+        return result
+
+    def latest_telemetry_analysis(self) -> dict | None:
+        with self._lock, self._connect() as connection:
+            self._initialize(connection)
+            row = connection.execute(
+                "SELECT run_id,event_ref,state,reason,profiles_updated,"
+                "recommendations_created,source_observations,created_at "
+                "FROM telemetry_profile_analysis ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        return dict(row)
 
     def upsert_profile(self, profile: AttackerBehaviorProfile) -> None:
         serialized = profile.model_dump_json()

@@ -1,6 +1,6 @@
 ﻿# Decentralized AI Self-Evolving Honeypot Network
 
-An experimental cybersecurity research prototype for adaptive honeypots,
+DAHIN is an experimental cybersecurity research prototype for adaptive honeypots,
 behavioral threat analysis, and decentralized threat intelligence.
 
 ## Project Status
@@ -8,6 +8,17 @@ behavioral threat analysis, and decentralized threat intelligence.
 Prototype: the current behavior-conditioned policy is deterministic and
 rule-based. It does not implement a GAN, reinforcement learning, or live
 network enforcement. Scenario evaluations use synthetic interactions.
+
+The `deployment-v1` branch contains a separate anonymous placement frontend
+for Vercel and a narrowly allowlisted snapshot API on Render. Visitors can run
+bounded synthetic simulations entirely in browser-tab memory; the public API
+remains read-only and does not receive those runs. The interactive heuristics
+are explicitly separate from the trained local profile model and controlled
+Cowrie baseline. See
+[`docs/CLOUD_DEPLOYMENT_GUIDE.md`](docs/CLOUD_DEPLOYMENT_GUIDE.md) for exact
+hosting configuration and [`docs/INTERACTIVE_SANDBOX.md`](docs/INTERACTIVE_SANDBOX.md)
+for the scenarios, local workflow, safety boundaries, and limitations. The
+deployment branch keeps the released operational prototype isolated.
 
 ## Research Goals
 
@@ -518,6 +529,87 @@ describe the latest 30 events returned/streamed, not lifetime totals; summaries
 show source IP, event type, time, authentication result, and hashed session
 reference only. Passwords and command content are not displayed.
 
+For continuous local collection, run the loopback-only PowerShell follower from
+the repository root after starting the API and Cowrie. It snapshots the
+container JSON log with `docker cp`, forwards only normalized events, preserves
+the cursor across restarts, and retries temporary API failures without moving
+past the unaccepted record:
+
+```powershell
+$env:PYTHONPATH = "$PWD\backend;$PWD"
+$env:HONEYPOT_TELEMETRY_INGEST_TOKEN = '<same local ingest token as backend>'
+.\deploy\cowrie\follow-cowrie.ps1 -StartAtEnd -PollSeconds 3
+```
+
+`-StartAtEnd` explicitly leaves records already present in Cowrie's log
+unprocessed and begins at the current end; omit it only when intentionally
+backfilling the whole log. The script refuses non-loopback API URLs and stores
+the raw snapshot and cursor under `%LOCALAPPDATA%\DAHIN\Cowrie` by default,
+outside Git. Keep that folder restricted because the original Cowrie JSON may
+contain sensitive values. Stop with Ctrl+C. On log rotation or truncation, the
+follower stops at the identity check; preserve the old cursor/log, inspect the
+rotation, then start a new cursor for the new file. No Cowrie command, log
+content, or uploaded file is executed. The Python CLI also has `--follow` for
+an append-only local JSONL file; it retries only transient HTTP/network errors.
+Each successful non-dry-run poll sends an authenticated Cowrie heartbeat. The
+`GET /api/v1/telemetry/sensors` view reports `recent` for a heartbeat within
+30 seconds and `stale` afterward. This is a last-report signal, not proof of
+sensor hardware identity; the sensor ID is self-reported under the shared
+ingestion token. The dashboard's `Live` badge separately reports its SSE/API
+connection.
+
+For a single polling process that handles Cowrie plus existing Zeek and/or
+Suricata output files, use `deploy/telemetry/run-local-sensors.ps1` from the
+Windows user session that can access Docker. Example (set the token in this
+terminal from the restricted token file without printing it):
+
+```powershell
+$env:HONEYPOT_TELEMETRY_INGEST_TOKEN = (Get-Content -LiteralPath $ingestFile -Raw).Trim()
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File `
+  '.\deploy\telemetry\run-local-sensors.ps1' `
+  -ApiUrl 'http://127.0.0.1:8000' `
+  -SensorTokenEnvironmentVariable 'HONEYPOT_TELEMETRY_INGEST_TOKEN' `
+  -CowrieSensorId 'cowrie-local-01' `
+  -CowrieStartAtEnd `
+  -ZeekLogPath 'C:\AuthorizedLab\zeek\conn.log' `
+  -ZeekSensorId 'zeek-local-01' `
+  -SuricataEvePath 'C:\AuthorizedLab\suricata\eve.json' `
+  -SuricataSensorId 'suricata-local-01' `
+  -PollSeconds 3
+```
+
+Omit Zeek/Suricata parameters when those authorized sensors are not running.
+`-CowrieStartAtEnd` creates a new Cowrie cursor at the current snapshot end;
+it does not skip previously existing records for Zeek/Suricata, so use
+reviewed fresh/rotated log paths or their existing cursors for those sources.
+The collector never starts packet capture, scans networks, or issues network
+actions. Ctrl+C stops polling. If Windows blocks the script file, the explicit
+`-ExecutionPolicy Bypass` applies only to that PowerShell process and does not
+change the machine or user execution-policy setting.
+
+For a one-batch operational measurement, use the current adapter and an
+explicit cursor outside the repository. Set the ingestion token and optional
+read token in the shell first; the command reports request latency, API/SSE
+delivery observations, persisted-event visibility, event accounting, and
+optional backend CPU/RSS samples. `dashboard_render_latency` is intentionally
+unavailable because the CLI cannot observe a browser paint. This is a single
+batch measurement, not sustained throughput or capacity evidence:
+
+```powershell
+$backendPid = (Get-NetTCPConnection -LocalPort 8000 -State Listen).OwningProcess | Select-Object -First 1
+python -m app.telemetry.benchmark `
+  --source cowrie `
+  --log-file "$env:LOCALAPPDATA\DAHIN\Telemetry\cowrie.json" `
+  --api-url 'http://127.0.0.1:8000' `
+  --sensor-id 'cowrie-local-01' `
+  --cursor-file "$env:LOCALAPPDATA\DAHIN\Telemetry\benchmark.cursor.json" `
+  --backend-pid $backendPid
+```
+
+Use `--source zeek` with a conn.log path or `--source suricata` with an EVE
+JSONL path when those authorized sensor processes are running. The benchmark
+consumes through the same cursor and telemetry API as the adapters.
+
 Stop Cowrie while retaining its named-volume logs and state:
 
 ```powershell
@@ -607,8 +699,7 @@ synthetic login targets; repeated-connection profiles suggest varied
 simulated responses; session and multi-protocol categories suggest additional
 inert synthetic assets or observability. Unknown/insufficient profiles only
 suggest collecting more telemetry. Recommendations never execute commands,
-use captured credentials, expose a service, change a firewall, or automatically
-deploy a decoy.
+use captured credentials, change a firewall, or automatically activate a decoy.
 
 Evaluate and explicitly approve a recommendation with separate calls:
 
@@ -630,6 +721,72 @@ simulator does not emit native sensor traffic and no labeled real-world
 validation set exists. A passing evaluation validates this local workflow; it
 does not establish detection accuracy or deception effectiveness. Approval
 records review state only and does not activate enforcement or deployment.
+
+Event-triggered profile recomputation is opt-in. Set
+`HONEYPOT_AUTO_PROFILE_ENABLED=true` to trigger the existing profile service
+after a new external telemetry event is durably recorded. The default minimum
+is three observations from that source IP; `HONEYPOT_AUTO_PROFILE_MIN_EVENTS`
+accepts 3–100 and `HONEYPOT_AUTO_PROFILE_WINDOW_SECONDS` accepts 60–86,400.
+To limit repeated full-profile recomputations, a source is analyzed at most
+once per 10 seconds by default; configure
+`HONEYPOT_AUTO_PROFILE_COOLDOWN_SECONDS` from 0–300 to change that interval.
+A local synthetic-trained profile model must be configured. The
+`GET /api/v1/telemetry/analysis` endpoint reports the most recent status using a hashed event
+reference and aggregate counts only. Failures are recorded without undoing an
+accepted event. The existing authenticated SSE stream sends a profile refresh
+hint. Automation does not run synthetic evaluation, approve recommendations,
+or activate decoys.
+
+The live-feed `Live` label reports the browser's SSE connection to the API; it
+does not attest that a sensor is connected. Separately, adapters that send
+authenticated heartbeats appear in `GET /api/v1/telemetry/sensors`; known
+sensors become stale after 30 seconds without a report. This is a
+self-reported last-seen signal, not hardware identity or an expected-sensor
+allowlist. Cowrie summaries update as new events arrive; alerts are emitted
+only when a configured rule matches. Quiet or successful emulated sessions
+may correctly produce no alert.
+
+After a passing local evaluation and a separate approval, an administrator can
+explicitly activate a validated bundle in the local synthetic decoy catalog.
+Catalog activation alone does not start a service or enforce network policy.
+The dashboard lists the state and offers rollback. Rollback deactivates catalog
+entries while retaining generated records and activation/rollback audit rows.
+The action is idempotent per recommendation:
+
+```powershell
+$recommendationId = '<approved recommendation ID>'
+$deployment = Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:8000/api/v1/deception/recommendations/$recommendationId/activate"
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/decoys/deployments"
+Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:8000/api/v1/decoys/deployments/$($deployment.deployment_id)/rollback"
+```
+
+For a controlled local runtime check, an administrator can separately start
+one fixed-content, inert HTTP page for an already approved active deployment.
+Set `HONEYPOT_LOCAL_DECOY_ENABLED=true` and
+`HONEYPOT_LOOPBACK_DECOY_PORT=8765` before starting the backend. The optional
+service binds only to `127.0.0.1`, serves a generic document-portal page, and
+records only a `read` interaction for the deployment's first allowlisted
+asset. It does not execute requests, serve generated payloads, expose a public
+honeypot, or deploy host/network policy. Keep the API and service loopback-only.
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:HONEYPOT_API_ADMIN_TOKEN" }
+$service = Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:8000/api/v1/decoys/deployments/$($deployment.deployment_id)/service/activate" `
+  -Headers $headers
+Invoke-RestMethod "http://127.0.0.1:8765/healthz"
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/decoys/services" -Headers $headers
+Invoke-RestMethod -Method Post `
+  -Uri 'http://127.0.0.1:8000/api/v1/decoys/services/emergency-shutdown' `
+  -Headers $headers
+```
+
+Deployment activation, listener start, health route, emergency stop, and
+rollback are covered by the isolated loopback API integration test. The
+service is a safe demonstration stub, not a general-purpose adaptive
+honeypot listener.
 
 Dashboard profile, anomaly-index, cluster, recommendation, evaluation, and
 approval views use the corresponding `/api/v1/profiles` and
@@ -935,6 +1092,28 @@ the test instructions below):
 python -m pytest -q backend/tests/test_strategy_sharing.py::test_two_organization_replication_and_untrusted_third_node
 ```
 
+### Continuous configured-peer synchronization
+
+The standalone HTTP node can keep synchronizing records while its Uvicorn
+process is running. In a separate terminal for each node, load that node's
+own config and secrets, then start one worker:
+
+```powershell
+$env:PYTHONPATH = "$PWD\backend;$PWD"
+$env:HONEYPOT_NODE_CONFIG = 'D:\node-a\node-a.json'
+python -m app.network.sync_worker --interval-seconds 10
+```
+
+Run the command independently for node B with its own configuration,
+database, private signing key, and environment secrets. The worker only sends
+records signed by that local node to explicitly configured, enabled peers; it
+never relays imported records. A successful transfer is not resubmitted every
+poll. Failed exchanges are retried on the next pass, recorded in the peer's
+existing attempt/health tables, and remote duplicates remain idempotent. Use
+`--once` for a single pass, or Ctrl+C to stop. This is an operator-launched
+poller over configured HTTP(S) endpoints, not discovery, consensus, or
+multi-machine availability.
+
 The full suite and focused replication test must run from a fresh source-only
 temporary copy because importing the app can initialize local SQLite stores
 and the checkpoint key. Use the exclusion-aware PowerShell procedure in
@@ -1021,18 +1200,23 @@ duplicates**. Administrator login, logout, and re-login succeeded. Telemetry
 and Cowrie activity rendered with 3 successful emulated logins, 6 session
 events, 0 failed logins, and 0 command attempts.
 
-Profile recomputation produced one 15-observation profile classified as
-Authentication Probing (mean anomaly index 0.438, cluster 4) using
-`attacker-profile-synthetic-v1`. One deception recommendation passed local
+Profile recomputation historically produced one 15-observation profile
+classified as Authentication Probing (mean anomaly index 0.438, cluster 4)
+using `attacker-profile-synthetic-v1`. A later review found no failed logins
+in that successful-only aggregate; the historical label remains in the
+snapshot for audit, while the current deterministic evidence gate abstains to
+`unknown`. One deception recommendation passed local
 synthetic evaluation (8/8 interactions, 10 synthetic decoys, 678.5 ms) and was
 approved. Approval is recorded workflow state only; it does not deploy decoys
 or enforce a policy. The model is trained on synthetic data, and these results
 do not establish real-world detection or defense effectiveness.
 
 The populated alerts and incidents panels were not visually verified, and the
-optional node dashboard was unconfigured. The sidebar text “Simulation mode /
-Synthetic activity only” is misleading when real sensor telemetry is also
-shown; the wording remains unchanged. The complete startup, restricted
+optional node dashboard was unconfigured. The misleading sidebar wording was
+changed to “Offline experiments / Synthetic scenarios; sensor feed separate”
+so the operational dashboard distinguishes generated scenarios from sensor
+telemetry. The wording change is covered by frontend source/render checks but
+has not had a separate manual browser review. The complete startup, restricted
 temporary-token-file handling, and cleanup steps are in
 [`docs/FINAL_DEMO_GUIDE.md`](docs/FINAL_DEMO_GUIDE.md).
 
@@ -1103,3 +1287,182 @@ warning**; frontend tests, **8 passed**; production build succeeded with
 output directed to `%TEMP%`. The warning is Starlette's deprecation notice
 about `httpx` use with `TestClient`. These checks validate local code paths,
 not sensor deployment or real-world defense effectiveness.
+
+## DAHIN research evidence update (2026-11-27)
+
+The research workflow includes a privacy-filtered review of one public
+CyberLab Cowrie daily export (7,465 sessions, 35,742 events; CC-BY-4.0) and a
+leakage-aware comparison of four profile-model candidates on independently
+seeded synthetic splits. The public dataset has no trusted behavior labels,
+so real-data accuracy, precision, recall, and F1 are unavailable. Every
+candidate scored 100% accuracy and macro-F1 on the generated synthetic holdout;
+the fixed evidence-rule baseline mirrors the generator's class thresholds, so
+these scores do not establish operational performance.
+An exact-vector audit found 40–41 same-label feature collisions across the
+seeded splits, another limitation; the central issue is the generator's
+deterministic class-defining feature ranges and label-feature circularity.
+
+A separate alternate-generator challenge now tests overlapping latent
+behaviors, mixed features, missing aggregates, and noisy counts without tuning
+on the challenge split. In that authored synthetic challenge, random forest
+measured 0.860 macro-F1 versus 0.516 for fixed evidence rules; this is not
+real-world validation. The public read-only snapshot displays both results.
+
+A paired 10-scenario × 5-repetition experiment completed 50/50 runs each in
+static baseline, adaptive, and closed-loop modes. Synthetic detection coverage
+was 33.3%, 40.0%, and 40.4%; seeded engagement estimates were 28%, 30%, and
+20%. A paired ten-scenario cluster bootstrap estimated adaptive-minus-closed-
+loop engagement at -10.0 percentage points with a 95% interval from -28.0 to
+4.0, so the observed difference is inconclusive. The public read-only snapshot
+includes these sanitized results with their provenance and limitations. The
+browser sandbox still runs locally in the
+browser and does not send its simulations to the operational API. Exact
+methods, checksums, metrics, and reproduction commands are in
+[`docs/EXPERIMENTAL_RESULTS.md`](docs/EXPERIMENTAL_RESULTS.md) and
+[`docs/EXPERIMENTAL_EVALUATION.md`](docs/EXPERIMENTAL_EVALUATION.md).
+
+The local replication demonstration has repeatable tests for three, four,
+and five simulated node processes. Nodes use separate temporary SQLite stores
+and test-only Ed25519 keys over direct localhost HTTP; tests cover pending
+imports, duplicates, tampering, unknown keys, downtime, and recovery. This is
+not a multi-machine deployment or consensus protocol. See
+[`docs/DEMO_GUIDE.md`](docs/DEMO_GUIDE.md) for commands.
+
+## Final DAHIN verification (2026-11-29)
+
+The latest isolated source-copy regression run reported **404 backend tests
+passed, 0 failed, 0 skipped**, with one Starlette/httpx deprecation warning.
+The frontend suite reported **28 passed, 0 failed, 0 skipped**; the public
+configuration Vite build succeeded (35 modules). An automated Chrome/Playwright
+run exercised the rendered research dashboard and browser-local sandbox at
+desktop, tablet, and mobile viewport widths. It observed no console/page
+errors, failed or external requests, or operational API calls from sandbox
+actions. The public browser requested only the sanitized snapshot endpoint.
+
+This does not replace real sensor or field validation: no new live
+Cowrie/Zeek/Suricata collection was performed in this final cycle. The authored
+synthetic challenge measured random-forest macro-F1 0.860 versus 0.516 for
+fixed rules; these are synthetic labels, not real-world validation. See
+[`docs/UPGRADE_PROGRESS.md`](docs/UPGRADE_PROGRESS.md),
+[`docs/FINAL_PLACEMENT_STATUS.md`](docs/FINAL_PLACEMENT_STATUS.md), and
+[`docs/RELEASE_READINESS.md`](docs/RELEASE_READINESS.md) for evidence,
+deployment gates, and remaining limits.
+
+## Real-time operational prototype status (2026-12-04)
+
+The separate local real-time increment added authenticated external telemetry,
+Cowrie cursor polling, event-triggered profile analysis, sensor heartbeats and
+SSE refresh hints, local synthetic decoy-catalog approval/rollback, and a
+signed peer polling worker. Its final isolated backend suite reported
+**416 passed, 0 failed, 0 skipped, 1 Starlette/httpx warning**; frontend tests
+reported **31 passed** and the Vite production build succeeded. A controlled
+Cowrie probe yielded 15 accepted records from a log snapshot in an isolated
+API. Three-, four-, and five-node localhost synchronization tests passed.
+
+This is not continuous multi-sensor operations: live Zeek and Suricata were
+not run, the browser automation bridge could not visually verify the
+operational dashboard, and no live sensor batch was forwarded during this
+execution because the restricted shell could not copy Docker files out of the
+Cowrie container. A loopback-only fixed-content service is available as a
+separate approved demonstration path; it is not dynamic deployment. The new
+benchmark command measures one actual adapter batch's API/SSE/API-visibility
+latencies and process samples when provided; sustained event-loss, browser
+render, and capacity results remain unmeasured. Keep operational services on
+loopback. See
+[`docs/REALTIME_FINAL_ACCEPTANCE.md`](docs/REALTIME_FINAL_ACCEPTANCE.md),
+[`docs/REALTIME_DEPLOYMENT_GUIDE.md`](docs/REALTIME_DEPLOYMENT_GUIDE.md), and
+[`docs/REALTIME_SECURITY_AUDIT.md`](docs/REALTIME_SECURITY_AUDIT.md) for the
+acceptance matrix and reproduction limits.
+## Real-time operational acceptance status
+
+The operational telemetry and node-sync increment is documented in
+[`docs/REALTIME_FINAL_ACCEPTANCE.md`](docs/REALTIME_FINAL_ACCEPTANCE.md) and
+[`docs/REALTIME_DEPLOYMENT_GUIDE.md`](docs/REALTIME_DEPLOYMENT_GUIDE.md). The
+latest source-only backend run passed **432 tests** with one existing
+Starlette/httpx `TestClient` deprecation warning. The frontend suite passed
+**32 tests**, and the operational Vite production build succeeded. The
+controlled Cowrie follower and its same-origin restart/cursor recovery were
+verified in a prior isolated run. Zeek/Suricata live sensor execution and
+visual browser verification remain blocked: the current Windows execution
+context has no Docker Engine named pipe or browser access host, and no Zeek or
+Suricata binaries are installed. Backend, dashboard, and sensor startup still
+uses separate terminals; no unified supervisor is implemented. The optional
+approved decoy runtime is a bounded loopback HTTP demonstration of generated
+synthetic content. Listener activation now performs an HTTP health check, and the deployment API reports
+catalog approval separately from the actual listener state. It is not an SSH
+honeypot or automatic network deployment. Keep all operational services on
+loopback/private lab networks.
+# DAHIN real-time local operations
+
+On Windows, the loopback-only operational manager provides one entry point for
+setup, service lifecycle, status, logs, verification, a local node demo, and
+cursor-based telemetry benchmarking. It creates a disposable backend source
+copy and stores its database, generated local tokens, logs, and cursors under
+`%LOCALAPPDATA%\DAHIN\Realtime`; it does not select the checkout's SQLite
+stores or signing keys.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\dahin.ps1 setup -FreshRuntime
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\dahin.ps1 start -Mode core
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\dahin.ps1 status
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\dahin.ps1 verify
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\dahin.ps1 logs
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\dahin.ps1 stop
+```
+
+`core` means API and dashboard only. In the verified loopback `full` mode,
+the manager can start Cowrie and the isolated Zeek/Suricata sensor sidecars
+with their log paths supplied; this does not enable broad host packet capture.
+For the browser/sensor/recovery acceptance runner, see
+[`docs/REALTIME_DEPLOYMENT_GUIDE.md`](docs/REALTIME_DEPLOYMENT_GUIDE.md). The
+earlier blocked-run note below is historical; current sensor, browser,
+restart, and benchmark evidence is recorded in the 2026-12-24 closure section.
+
+### Current live operational verification (2026-12-23)
+
+The dated section above records an earlier blocked run. A later authorized
+loopback lab run verified genuine Cowrie, Zeek, and Suricata event flow,
+authenticated Playwright rendering, and all-three-sensor/backend/follower
+restart recovery. The 30-second controlled Cowrie benchmark observed 30 log
+records: 1 accepted during measurement, 29 confirmed duplicates already
+accepted by the normal follower, and 0 unaccounted. See
+[`docs/REALTIME_FINAL_ACCEPTANCE.md`](docs/REALTIME_FINAL_ACCEPTANCE.md),
+[`docs/REALTIME_TEST_REPORT.md`](docs/REALTIME_TEST_REPORT.md), and
+[`docs/REALTIME_BENCHMARK_REPORT.md`](docs/REALTIME_BENCHMARK_REPORT.md) for
+exact measurements, browser evidence, test counts, and limitations. This is
+local controlled telemetry only: it does not demonstrate public sensor
+exposure, consensus, real-world detection accuracy, or production readiness.
+
+### Final closure measurements (2026-12-24)
+
+The final local closure cycle completed a five-minute loopback Cowrie
+benchmark: **255 observed records, 65 accepted, 190 confirmed duplicates, 0
+unaccounted**. Throughput was 0.847 accounted records/s. Ingestion, API
+visibility, and SSE p95 were 264.544 ms, 298.404 ms, and 276.015 ms. Backend
+process CPU averaged 81.986% across 18 non-empty samples; peak RSS was
+213,045,248 bytes. These figures describe one controlled local workload and
+are not a capacity or production SLO claim. A separate 12-sample Cowrie
+timestamp-to-dashboard measurement had a 12,422.5 ms median and 31,669 ms
+nearest-rank p95. It includes sensor log creation and forwarding and assumes
+synchronized local clocks; API/SSE measurements do not show an isolated
+frontend polling bottleneck.
+
+Final regression was **444 backend tests passed, 0 failed, 0 skipped, 1
+Starlette/httpx deprecation warning**; **32 frontend tests passed**; Vite 6.4.5
+production build passed. Four-node localhost signed-intelligence transfer,
+tamper/untrusted rejection, duplicate handling and peer restart recovery
+passed. A previously pending recommendation was evaluated, approved,
+activated as a loopback-only synthetic HTTP decoy, health-checked, exercised
+once, and rolled back. A fresh manager-owned API/UI test on alternate loopback
+ports passed setup, startup, health, ledger verification, and shutdown.
+Details and exact scope are in
+[`docs/REALTIME_HANDOVER.md`](docs/REALTIME_HANDOVER.md) and the linked
+acceptance, benchmark, and test reports.
+
+Three portfolio bullets and a concise interview explanation are in
+[`docs/REALTIME_HANDOVER.md`](docs/REALTIME_HANDOVER.md). The controlled
+dashboard screenshots are kept outside the repository at
+`%LOCALAPPDATA%\DAHIN\Realtime\closure-browser-20261224` and are not release
+artifacts. The operational project remains a local prototype: it has no WAN
+consensus, real-world labeled classifier validation, automatic policy
+enforcement, or public operational API deployment.

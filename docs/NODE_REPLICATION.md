@@ -437,6 +437,32 @@ An eligible event below threshold is aggregated locally. Once the threshold is
 met, the response includes the local signed record ID; an administrator still
 chooses when to synchronize it to peers.
 
+## Long-running synchronization worker
+
+The node API may be accompanied by one polling worker process per node. It
+loads the same local `HONEYPOT_NODE_CONFIG`, key file, database, and peer
+secrets as that node's Uvicorn process. The worker enumerates at most 500
+records published by the local node, skips the last successfully delivered
+record/peer pair, and sends unsynced records only to enabled configured peers.
+Imported records are never relayed. Failed transfers are retried on the next
+poll; the existing peer-health and sync-attempt tables retain outcomes. The
+remote importer is idempotent, so an interrupted response can safely be retried.
+
+From the project root, start a separate worker terminal for each node:
+
+```powershell
+$env:PYTHONPATH = "$PWD\backend;$PWD"
+$env:HONEYPOT_NODE_CONFIG = 'D:\node-a\node-a.json'
+python -m app.network.sync_worker --interval-seconds 10
+```
+
+For node B, set its own config path and environment variables before running
+the same command. `--once` performs one pass; Ctrl+C stops continuous polling.
+The worker does not listen on a port, discover peers, create node identities,
+or copy private keys between nodes. Use HTTPS for peers outside loopback.
+Repeated requests after connection recovery remain idempotent, but this
+prototype has no multi-machine availability guarantees or consensus.
+
 ## Tests
 
 Run `python -m pytest backend/tests/test_network_replication.py -q` for the

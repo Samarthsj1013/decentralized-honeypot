@@ -73,6 +73,12 @@ class HoneypotService:
             for generated in generated_decoys
         ]
 
+    def unregister_generated_decoys(self, decoy_ids) -> None:
+        """Remove rolled-back generated assets from the in-process catalog."""
+        for decoy_id in decoy_ids:
+            if decoy_id not in {"decoy-finance-001", "decoy-credential-001", "decoy-database-001"}:
+                self._decoys.pop(decoy_id, None)
+
     def list_decoys(self) -> list[DecoyAsset]:
         return list(self._decoys.values())
 

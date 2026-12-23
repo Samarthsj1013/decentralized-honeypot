@@ -1,0 +1,61 @@
+services:
+  zeek:
+    image: zeek/zeek:8.0.12
+    container_name: dahin-zeek-sensor
+    network_mode: "container:honeypot-cowrie"
+    # Keep each sensor process in its own timestamped directory. Zeek may
+    # truncate a default conn.log on restart; immutable run directories let
+    # the host follower keep a separate persistent cursor for every run.
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["run_dir=/logs/run-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p \"$$run_dir\"; exec zeek -i lo local \"Log::default_logdir=$$run_dir\""]
+    working_dir: /logs
+    volumes:
+      - zeek-logs:/logs
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 512m
+    cpus: 0.75
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: "2"}
+
+  suricata:
+    image: jasonish/suricata:7.0.11
+    container_name: dahin-suricata-sensor
+    network_mode: "container:honeypot-cowrie"
+    # Run directly as root with only packet-capture and read-only config access
+    # capabilities. The named log volume is root-owned so the read-only root
+    # image can write logs without CAP_DAC_OVERRIDE or recursive entrypoint
+    # chown.
+    user: "0:0"
+    entrypoint: ["/usr/bin/suricata"]
+    command: ["-i", "lo", "-l", "/var/log/suricata", "-c", "/etc/suricata/suricata.yaml"]
+    volumes:
+      - suricata-logs:/var/log/suricata
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+      - /var/lib/suricata:rw,noexec,nosuid,nodev,size=128m
+      - /var/run:rw,noexec,nosuid,nodev,size=16m
+    cap_drop: [ALL]
+    cap_add: [NET_RAW, NET_ADMIN, DAC_READ_SEARCH]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 96
+    mem_limit: 768m
+    cpus: 1.0
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: "2"}
+
+volumes:
+  zeek-logs:
+    name: dahin-realtime-zeek-logs
+  suricata-logs:
+    name: dahin-realtime-suricata-logs

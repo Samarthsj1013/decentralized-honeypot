@@ -40,6 +40,32 @@ class LiveUpdateHub:
         # Send only a refresh hint; detailed evidence is fetched via the API.
         self._publish({"kind": "incident", "id": f"incident-{incident_id}", "data": {"incident_id": incident_id}})
 
+    def publish_profile_update(self, status: dict[str, Any]) -> None:
+        # The browser fetches profile/recommendation data through its existing
+        # authenticated APIs; the stream carries only a refresh hint and counts.
+        self._publish({
+            "kind": "profiles",
+            "id": status["run_id"],
+            "data": {
+                "state": status["state"],
+                "profiles_updated": status["profiles_updated"],
+                "recommendations_created": status["recommendations_created"],
+            },
+        })
+
+    def publish_sensor_update(self, status: dict[str, Any]) -> None:
+        """Publish a heartbeat status without credentials or event content."""
+        self._publish({
+            "kind": "sensor",
+            "id": f"sensor-{status['source_system']}-{status['sensor_id']}",
+            "data": {
+                "source_system": status["source_system"],
+                "sensor_id": status["sensor_id"],
+                "last_seen_at": status["last_seen_at"],
+                "status": status["status"],
+            },
+        })
+
     def _publish(self, message: dict[str, Any]) -> None:
         with self._lock:
             subscribers = tuple(self._subscribers.values())

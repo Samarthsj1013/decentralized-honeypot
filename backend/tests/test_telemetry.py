@@ -70,6 +70,57 @@ def test_ingestion_requires_configured_bearer_token(monkeypatch):
     assert event_ledger.list_entries() == []
 
 
+def test_sensor_heartbeat_is_authenticated_bounded_and_reports_stale_state(tmp_path, monkeypatch):
+    from app.telemetry.sensors import SQLiteSensorHealthStorage
+
+    storage = SQLiteSensorHealthStorage(tmp_path / "sensor-health.sqlite3")
+    monkeypatch.setattr(routes, "telemetry_sensor_storage", storage)
+    monkeypatch.setenv("HONEYPOT_API_READ_TOKEN", "reader-token-for-heartbeat-test-0001")
+    monkeypatch.setenv("HONEYPOT_API_ADMIN_TOKEN", "admin-token-for-heartbeat-test-0001")
+    body = {"source_system": "cowrie", "sensor_id": "cowrie-lab-01"}
+
+    assert client.post("/api/v1/telemetry/sensors/heartbeat", json=body).status_code == 401
+    assert client.post(
+        "/api/v1/telemetry/sensors/heartbeat",
+        json={**body, "extra": "rejected"},
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    ).status_code == 422
+    assert client.post(
+        "/api/v1/telemetry/sensors/heartbeat",
+        content=b" " * 1025,
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+    ).status_code == 413
+
+    accepted = client.post(
+        "/api/v1/telemetry/sensors/heartbeat",
+        json=body,
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    assert accepted.status_code == 200
+    assert client.get("/api/v1/telemetry/sensors").status_code == 401
+    result = client.get(
+        "/api/v1/telemetry/sensors",
+        headers={"Authorization": "Bearer reader-token-for-heartbeat-test-0001"},
+    ).json()
+    assert result["stale_after_seconds"] == 30
+    assert result["items"][0]["status"] == "recent"
+    assert result["items"][0]["heartbeat_count"] == 1
+    assert "source_ip" not in result["items"][0]
+
+    with storage._connect() as connection:
+        connection.execute(
+            "UPDATE telemetry_sensor_health SET last_seen_at=?",
+            ("2000-01-01T00:00:00+00:00",),
+        )
+    stale = client.get(
+        "/api/v1/telemetry/sensors",
+        headers={"Authorization": "Bearer reader-token-for-heartbeat-test-0001"},
+    ).json()["items"][0]
+    assert stale["status"] == "stale"
+    assert event_store.count_events() == 0
+    assert event_ledger.list_entries() == []
+
+
 def test_openapi_documents_normalized_ingestion_request():
     schema = client.get("/openapi.json").json()
     request_schema = schema["paths"]["/api/v1/telemetry/ingest"]["post"]["requestBody"]["content"]["application/json"]["schema"]
@@ -264,4 +315,80 @@ def test_simulator_interaction_source_remains_distinct_from_external():
     assert simulator.json()["source"] == "simulator"
     assert external.status_code == 201
     assert external.json()["event"]["source"] == "external"
+
+
+def test_opt_in_profile_automation_waits_for_evidence_and_is_durable(tmp_path, monkeypatch):
+    from app.profiling.automation import TelemetryProfileAutomation
+    from app.profiling.storage import SQLiteProfileStorage
+
+    monkeypatch.setenv("HONEYPOT_AUTO_PROFILE_ENABLED", "true")
+    monkeypatch.setenv("HONEYPOT_AUTO_PROFILE_MIN_EVENTS", "3")
+    storage = SQLiteProfileStorage(tmp_path / "analysis.sqlite3")
+
+    class StubProfiles:
+        def __init__(self):
+            self.calls = 0
+
+        def recompute(self, window_seconds):
+            assert window_seconds == 3600
+            self.calls += 1
+            return ([object()], 1)
+
+    profiles = StubProfiles()
+    automation = TelemetryProfileAutomation(event_store, profiles, storage)
+    monkeypatch.setattr(routes, "telemetry_profile_automation", automation)
+
+    first = ingest(external_event_id="auto-1", severity="low", event_type="cowrie_session_connected")
+    second = ingest(external_event_id="auto-2", severity="low", event_type="cowrie_session_connected")
+    assert first.status_code == second.status_code == 201
+    assert storage.latest_telemetry_analysis()["state"] == "skipped"
+    assert profiles.calls == 0
+
+    third = ingest(external_event_id="auto-3", severity="low", event_type="cowrie_session_connected")
+    assert third.status_code == 201
+    latest = storage.latest_telemetry_analysis()
+    assert latest["state"] == "completed"
+    assert latest["source_observations"] == 3
+    assert latest["profiles_updated"] == 1
+    assert latest["recommendations_created"] == 1
+    assert profiles.calls == 1
+    assert automation.status()["minimum_source_interval_seconds"] == 10
+
+    fourth = ingest(external_event_id="auto-4", severity="low", event_type="cowrie_session_connected")
+    assert fourth.status_code == 201
+    throttled = storage.latest_telemetry_analysis()
+    assert throttled["state"] == "skipped"
+    assert throttled["reason"] == "source_cooldown_active"
+    assert throttled["source_observations"] == 4
+    assert profiles.calls == 1
+
+    replay = ingest(external_event_id="auto-3", severity="low", event_type="cowrie_session_connected")
+    assert replay.status_code == 200
+    assert storage.latest_telemetry_analysis()["run_id"] == throttled["run_id"]
+    assert SQLiteProfileStorage(storage.database_path).latest_telemetry_analysis() == throttled
+    assert "192.0.2.15" not in str(throttled)
+
+
+def test_profile_automation_is_off_by_default_and_does_not_analyze_simulator_events(monkeypatch, tmp_path):
+    from app.profiling.automation import TelemetryProfileAutomation
+    from app.profiling.storage import SQLiteProfileStorage
+
+    monkeypatch.delenv("HONEYPOT_AUTO_PROFILE_ENABLED", raising=False)
+
+    class NeverProfiles:
+        def recompute(self, _window_seconds):
+            raise AssertionError("automation should be disabled")
+
+    automation = TelemetryProfileAutomation(event_store, NeverProfiles(), SQLiteProfileStorage(tmp_path / "off.sqlite3"))
+    simulator = HoneypotEvent(
+        event_id="sim-only",
+        decoy_id="decoy-finance-001",
+        actor_id="simulator",
+        action="read",
+        source="simulator",
+        event_type="decoy_interaction",
+    )
+    assert automation.status()["enabled"] is False
+    assert automation.process_event(simulator) is None
+    assert automation.status()["last_run"] is None
 

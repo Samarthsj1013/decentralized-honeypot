@@ -9,7 +9,7 @@ from app.api.routes import router as honeypot_router
 from app.events.models import HoneypotEvent
 from app.events.store import event_store
 from app.ledger.service import event_ledger
-from app.security import access_control_status, auth_router, authorize_api_request, validate_cors_origins
+from app.security import access_control_status, auth_router, authorize_api_request, configured_cors_origins
 
 
 # The append-only ledger is the durable interaction source. Restore its
@@ -29,15 +29,16 @@ app = FastAPI(
     version="0.1.0",
 )
 
-cors_origins = [
-    origin.strip()
-    for origin in os.getenv(
-        "HONEYPOT_CORS_ORIGINS",
-        "http://127.0.0.1:5173,http://localhost:5173",
-    ).split(",")
-    if origin.strip()
-]
-cors_origins = validate_cors_origins(cors_origins)
+@app.middleware("http")
+async def api_access_control(request, call_next):
+    return await authorize_api_request(request, call_next)
+
+
+# Register CORS after the authorization middleware so it becomes the outer
+# middleware layer. Credentialed 401/403 responses then retain the exact
+# allowed origin header and the browser can distinguish auth failures from a
+# network/CORS failure during session bootstrap.
+cors_origins = configured_cors_origins()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
@@ -45,11 +46,6 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Accept", "Authorization", "Content-Type", "X-CSRF-Token"],
 )
-
-
-@app.middleware("http")
-async def api_access_control(request, call_next):
-    return await authorize_api_request(request, call_next)
 
 app.include_router(honeypot_router)
 app.include_router(auth_router)

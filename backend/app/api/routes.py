@@ -1,12 +1,15 @@
 import asyncio
+import atexit
+from http.client import HTTPConnection
 import hmac
 import json
 import os
 from urllib.parse import urlsplit
+from ipaddress import ip_address
 
 import httpx
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import IPvAnyAddress, ValidationError
 
@@ -34,6 +37,8 @@ from app.honeypot.generator import (
 )
 from app.honeypot.interaction import InteractionWorkflow
 from app.honeypot.bundle_generator import BehaviorConditionedBundleGenerator
+from app.honeypot.deployment import SyntheticDeceptionActivationService
+from app.honeypot.loopback_runtime import LoopbackDecoyRuntime
 from app.honeypot.bundles import (
     BundleConsistencyValidator, BundleGenerationResponse, BundleValidationResult,
     SyntheticDecoyBundle,
@@ -73,6 +78,7 @@ from app.profiling.models import (
 )
 from app.profiling.service import AttackerProfileService
 from app.profiling.storage import SQLiteProfileStorage
+from app.profiling.automation import TelemetryProfileAutomation
 from app.ledger.checkpoint import (
     CheckpointVerification,
     SignedCheckpoint,
@@ -98,9 +104,36 @@ from app.strategy_sharing import (
 from app.telemetry.alerts import TelemetryAlertService
 from app.telemetry.live import LiveUpdateHub
 from app.telemetry.models import CowrieEventSummary, TelemetryAlert, TelemetryIngestResponse, cowrie_summary, live_summary
+from app.telemetry.sensors import SensorHeartbeat, SQLiteSensorHealthStorage
 from app.telemetry.service import MAX_TELEMETRY_BODY_BYTES, TelemetryIngestionService
 
 router = APIRouter(prefix="/api/v1")
+
+
+def _safe_backend_service_url(value: str) -> bool:
+    """Avoid forwarding backend-held bearer tokens over remote cleartext HTTP."""
+    try:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            return False
+        if parsed.scheme == "https":
+            return True
+        host = parsed.hostname.casefold().rstrip(".")
+        if host == "localhost":
+            return True
+        try:
+            return ip_address(host).is_loopback
+        except ValueError:
+            return False
+    except ValueError:
+        return False
 
 
 async def _evaluate_intelligence_collection(event: HoneypotEvent) -> dict:
@@ -111,8 +144,7 @@ async def _evaluate_intelligence_collection(event: HoneypotEvent) -> dict:
         return {"status": "disabled"}
     parsed = urlsplit(base_url)
     if (
-        not base_url or len(token) < 32 or parsed.scheme not in {"http", "https"}
-        or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment
+        not base_url or len(token) < 32 or not _safe_backend_service_url(base_url)
     ):
         return {"status": "misconfigured"}
     if event.source != "external" or not event.sensor_id or not event.source_event_id or not event.source_ip:
@@ -154,7 +186,7 @@ async def network_node_dashboard():
     if not base_url or len(token) < 32:
         raise HTTPException(503, "Network node dashboard is not configured on the backend")
     parsed = urlsplit(base_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if not _safe_backend_service_url(base_url):
         raise HTTPException(503, "Network node dashboard URL configuration is invalid")
     try:
         async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
@@ -223,6 +255,52 @@ attacker_profile_service = AttackerProfileService(
     SQLiteProfileStorage(),
     incident_storage=incident_service.storage,
 )
+deception_activation_service = SyntheticDeceptionActivationService(
+    attacker_profile_service.storage,
+    generated_decoy_registry,
+    honeypot_service,
+    generator=bundle_generator,
+    validator=bundle_validator,
+)
+loopback_decoy_runtime: LoopbackDecoyRuntime | None = None
+
+
+def _get_loopback_decoy_runtime() -> LoopbackDecoyRuntime:
+    global loopback_decoy_runtime
+    if os.getenv("HONEYPOT_LOCAL_DECOY_ENABLED", "false").strip().casefold() != "true":
+        raise HTTPException(503, "Local decoy runtime is disabled; explicitly enable it for a loopback lab")
+    if loopback_decoy_runtime is None:
+        try:
+            port = int(os.getenv("HONEYPOT_LOOPBACK_DECOY_PORT", "8765"))
+        except ValueError:
+            raise HTTPException(503, "Local decoy port configuration is invalid") from None
+        if not 1024 <= port <= 65535:
+            raise HTTPException(503, "Local decoy port must be between 1024 and 65535")
+
+        def record(deployment_id, decoy_id, interaction):
+            event = interaction_workflow.record_interaction(decoy_id, interaction)
+            try:
+                generated_decoy_registry.record_deployment_runtime_action(
+                    deployment_id,
+                    "loopback_interaction_collected",
+                    actor="loopback_client",
+                )
+            except KeyError:
+                pass
+            return event
+
+        loopback_decoy_runtime = LoopbackDecoyRuntime(port=port, recorder=record)
+        atexit.register(loopback_decoy_runtime.stop_all)
+    return loopback_decoy_runtime
+
+
+telemetry_profile_automation = TelemetryProfileAutomation(
+    event_store,
+    attacker_profile_service,
+    attacker_profile_service.storage,
+    on_complete=live_update_hub.publish_profile_update,
+)
+telemetry_sensor_storage = SQLiteSensorHealthStorage()
 experiment_service = ExperimentService(ExperimentStorage())
 
 
@@ -267,6 +345,17 @@ async def _bounded_request_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
+async def _bounded_sensor_body(request: Request) -> bytes:
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > 1024:
+            raise HTTPException(413, "Sensor heartbeat body is too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @router.post(
     "/telemetry/ingest",
     response_model=TelemetryIngestResponse,
@@ -292,6 +381,7 @@ async def _bounded_request_body(request: Request) -> bytes:
 async def ingest_telemetry(
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     authorization: str | None = Header(default=None),
 ):
     configured_token = os.getenv("HONEYPOT_TELEMETRY_INGEST_TOKEN", "")
@@ -327,6 +417,8 @@ async def ingest_telemetry(
         raise HTTPException(422, safe_errors) from None
 
     event, created = telemetry_ingestion_service.ingest(payload)
+    if created and telemetry_profile_automation.enabled:
+        background_tasks.add_task(telemetry_profile_automation.process_event, event)
     try:
         # Re-run correlation for an exact retry as well: this repairs a prior
         # transient incident-store failure after the event itself was ledgered.
@@ -370,6 +462,50 @@ async def list_cowrie_events(limit: int = Query(default=30, ge=1, le=100)):
             if len(summaries) >= limit:
                 break
     return summaries
+
+
+@router.get("/telemetry/analysis", tags=["Live Telemetry"])
+async def telemetry_analysis_status():
+    """Report opt-in telemetry-to-profile automation status without event data."""
+    return telemetry_profile_automation.status()
+
+
+@router.post("/telemetry/sensors/heartbeat", tags=["Live Telemetry"])
+async def telemetry_sensor_heartbeat(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    """Record an authenticated adapter heartbeat, without event payloads."""
+    configured_token = os.getenv("HONEYPOT_TELEMETRY_INGEST_TOKEN", "")
+    supplied_token = _bearer_token(authorization)
+    if len(configured_token.encode("utf-8")) < 32:
+        raise HTTPException(503, "Sensor heartbeat requires a configured telemetry token")
+    if supplied_token is None or not hmac.compare_digest(supplied_token, configured_token):
+        raise HTTPException(401, "A valid telemetry bearer token is required", headers={"WWW-Authenticate": "Bearer"})
+    raw = await _bounded_sensor_body(request)
+    try:
+        heartbeat = SensorHeartbeat.model_validate_json(raw)
+    except ValidationError:
+        raise HTTPException(422, "Sensor heartbeat is invalid") from None
+    try:
+        result = telemetry_sensor_storage.record_heartbeat(
+            heartbeat.source_system,
+            heartbeat.sensor_id,
+        )
+    except OverflowError:
+        raise HTTPException(429, "Sensor registry capacity reached") from None
+    live_update_hub.publish_sensor_update(result)
+    return result
+
+
+@router.get("/telemetry/sensors", tags=["Live Telemetry"])
+async def list_telemetry_sensors():
+    """List sensor identities that have reported an authenticated heartbeat."""
+    return {
+        "items": telemetry_sensor_storage.list_sensors(),
+        "stale_after_seconds": 30,
+        "identity_note": "Sensor IDs are self-reported by holders of the shared telemetry ingestion token.",
+    }
 
 
 @router.get("/incidents/stats", response_model=IncidentStats, tags=["Incidents"])
@@ -456,6 +592,122 @@ async def evaluate_deception_recommendation(recommendation_id: str):
 @router.post("/deception/recommendations/{recommendation_id}/approve", response_model=DeceptionRecommendation, tags=["Adaptive Deception"])
 async def approve_deception_recommendation(recommendation_id: str):
     return attacker_profile_service.approve_recommendation(recommendation_id)
+
+
+@router.post("/deception/recommendations/{recommendation_id}/activate", tags=["Adaptive Deception"])
+async def activate_synthetic_recommendation(recommendation_id: str):
+    """Activate an approved bundle in the local synthetic API catalog only."""
+    return deception_activation_service.activate(recommendation_id)
+
+
+@router.get("/decoys/deployments", tags=["Adaptive Deception"])
+async def list_synthetic_deployments(limit: int = Query(default=100, ge=1, le=500)):
+    result = deception_activation_service.list(limit)
+    for deployment in result["items"]:
+        deployment_id = deployment["deployment_id"]
+        runtime_status = (
+            loopback_decoy_runtime.status(deployment_id)
+            if loopback_decoy_runtime is not None
+            else {"state": "stopped", "bind_host": "127.0.0.1", "port": None, "interactions": 0}
+        )
+        deployment["actual_service"] = {
+            "state": runtime_status["state"],
+            "bind_host": runtime_status["bind_host"],
+            "port": runtime_status["port"],
+            "interactions": runtime_status["interactions"],
+        }
+    return result
+
+
+@router.post("/decoys/deployments/{deployment_id}/rollback", tags=["Adaptive Deception"])
+async def rollback_synthetic_deployment(deployment_id: str):
+    """Rollback the catalog activation; persisted generated artifacts remain for audit."""
+    if loopback_decoy_runtime is not None:
+        runtime_status = loopback_decoy_runtime.status(deployment_id)
+        if runtime_status["state"] == "active":
+            loopback_decoy_runtime.stop(deployment_id)
+            generated_decoy_registry.record_deployment_runtime_action(
+                deployment_id, "loopback_service_stopped"
+            )
+    return deception_activation_service.rollback(deployment_id)
+
+
+@router.post("/decoys/deployments/{deployment_id}/service/activate", tags=["Adaptive Deception"])
+async def activate_loopback_decoy_service(deployment_id: str):
+    """Start the fixed inert service for a previously approved deployment."""
+    deployments = generated_decoy_registry.list_synthetic_deployments(limit=500)
+    deployment = next((item for item in deployments if item["deployment_id"] == deployment_id), None)
+    if deployment is None:
+        raise HTTPException(404, "Approved decoy deployment not found")
+    if deployment["state"] != "active" or not deployment["decoy_ids"]:
+        raise HTTPException(409, "An active, approved decoy deployment is required")
+    decoy = generated_decoy_registry.get(deployment["decoy_ids"][0])
+    safe_markers = {
+        "file": decoy is not None and (
+            decoy.content.get("synthetic_status") == "INVALID_SYNTHETIC"
+            or "SYNTHETIC TEST DATA ONLY" in decoy.content.get("content", "")
+        ),
+        "credential": decoy is not None and (
+            decoy.content.get("synthetic_status") == "INVALID_SYNTHETIC"
+            or decoy.content.get("authentication_state") == "DISABLED_SYNTHETIC"
+            or decoy.content.get("credential_status") == "INVALID_SYNTHETIC"
+        ),
+        "database_record": decoy is not None and (
+            decoy.content.get("synthetic_status") == "INVALID_SYNTHETIC"
+            or decoy.content.get("record_state") == "TEST_ONLY"
+        ),
+    }
+    if (decoy is None or decoy.synthetic_only is not True
+            or not safe_markers.get(decoy.decoy_type, False)):
+        raise HTTPException(409, "Deployment does not contain a validated synthetic decoy")
+    runtime = _get_loopback_decoy_runtime()
+    try:
+        result = runtime.activate(
+            deployment_id, deployment["decoy_ids"][0],
+            display_name=decoy.name, content=decoy.content,
+        )
+        # Do not report a running service until its own loopback health route
+        # responds successfully. This checks the listener, not just its thread.
+        connection = HTTPConnection("127.0.0.1", result["port"], timeout=1.0)
+        try:
+            connection.request("GET", "/healthz")
+            health = connection.getresponse()
+            health_body = health.read(64)
+            if health.status != 200 or health_body != b"ok\n":
+                raise OSError("loopback decoy health check failed")
+        finally:
+            connection.close()
+    except (OSError, RuntimeError, ValueError):
+        if loopback_decoy_runtime is not None:
+            loopback_decoy_runtime.stop(deployment_id, emergency=True)
+        raise HTTPException(409, "Loopback decoy service could not bind its configured port") from None
+    generated_decoy_registry.record_deployment_runtime_action(
+        deployment_id, "loopback_service_started"
+    )
+    return {**result, "health": "healthy", "catalog_state": deployment["state"]}
+
+
+@router.get("/decoys/services", tags=["Adaptive Deception"])
+async def list_loopback_decoy_services():
+    if loopback_decoy_runtime is None:
+        return {"items": [], "enabled": os.getenv("HONEYPOT_LOCAL_DECOY_ENABLED", "false").lower() == "true"}
+    return loopback_decoy_runtime.status()
+
+
+@router.post("/decoys/services/emergency-shutdown", tags=["Adaptive Deception"])
+async def emergency_shutdown_loopback_decoys():
+    if loopback_decoy_runtime is None:
+        return {"stopped": 0}
+    items = loopback_decoy_runtime.status()["items"]
+    stopped = 0
+    for item in items:
+        deployment_id = item["deployment_id"]
+        loopback_decoy_runtime.stop(deployment_id, emergency=True)
+        generated_decoy_registry.record_deployment_runtime_action(
+            deployment_id, "loopback_emergency_shutdown"
+        )
+        stopped += 1
+    return {"stopped": stopped}
 
 
 @router.get(

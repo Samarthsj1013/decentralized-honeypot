@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { API_BASE_URL, getAdminSession, loginAdmin, logoutAdmin, getNetworkNodeDashboard, getEvaluation, getScenarios, getTelemetryAlerts, getCowrieEvents, getIncidents, getIncidentStats, updateIncident, openTelemetryStream, runEvaluation, getBehaviorProfiles, getProfileStats, recomputeProfiles, getDeceptionRecommendations, evaluateDeceptionRecommendation, approveDeceptionRecommendation, runExperiment, getExperiments, getExperiment, downloadExperimentReport } from "./api.js";
+import { API_BASE_URL, getAdminSession, loginAdmin, logoutAdmin, getNetworkNodeDashboard, getEvaluation, getScenarios, getTelemetryAlerts, getCowrieEvents, getTelemetrySensors, getIncidents, getIncidentStats, updateIncident, openTelemetryStream, runEvaluation, getBehaviorProfiles, getProfileStats, recomputeProfiles, getDeceptionRecommendations, evaluateDeceptionRecommendation, approveDeceptionRecommendation, activateSyntheticRecommendation, getSyntheticDeployments, getActualServiceState, rollbackSyntheticDeployment, runExperiment, getExperiments, getExperiment, downloadExperimentReport, getPublicDemo } from "./api.js";
+import { publicDemoMetrics } from "./public-demo.js";
+import InteractiveSandbox from "./InteractiveSandbox.jsx";
+import "./sandbox.css";
 import {
   formatLatency,
   formatPercent,
@@ -309,10 +312,27 @@ function CowrieActivityPanel({ events, loading, error }) {
   );
 }
 
+function SensorHealthPanel({ sensors, loading, error }) {
+  return (
+    <section className="panel sensor-health-panel" aria-label="Telemetry sensor heartbeat status">
+      <div className="section-heading"><div><span className="eyebrow">INGESTION SOURCES</span><h2>Sensor heartbeat</h2><p>Authenticated adapters report while their forwarding process is running. Stale means no heartbeat for 30 seconds.</p></div><span className="incident-total">{sensors.length} known</span></div>
+      {error && <p className="incident-error" role="alert">Could not load sensor status: {error}</p>}
+      {loading ? <p className="live-empty">Loading sensor status…</p> : sensors.length === 0 ? <p className="live-empty">No sensor has reported a heartbeat yet. This does not prove that no sensor is configured.</p> : <ul className="sensor-health-list">{sensors.map((sensor) => (
+        <li className="sensor-health-item" key={`${sensor.source_system}:${sensor.sensor_id}`}>
+          <div><strong>{sensor.source_system} · {sensor.sensor_id}</strong><small>Last heartbeat {new Date(sensor.last_seen_at).toLocaleTimeString()} · {sensor.heartbeat_count} reports</small></div>
+          <span className={`live-status ${sensor.status === "recent" ? "live-connected" : "live-reconnecting"}`}><span className="status-dot" />{sensor.status === "recent" ? "Recent" : "Stale"}</span>
+        </li>
+      ))}</ul>}
+      <p className="sensor-health-note">The shared ingestion token authenticates the report; sensor IDs are self-reported, not hardware identity.</p>
+    </section>
+  );
+}
+
 function AttackerProfilesPanel() {
   const [profiles, setProfiles] = useState([]);
   const [stats, setStats] = useState(null);
   const [recommendations, setRecommendations] = useState([]);
+  const [deployments, setDeployments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -323,12 +343,13 @@ function AttackerProfilesPanel() {
     setLoading(true);
     setError("");
     try {
-      const [profilePage, profileStats, recommendationPage] = await Promise.all([
-        getBehaviorProfiles({ limit: 50 }), getProfileStats(), getDeceptionRecommendations({ limit: 50 }),
+      const [profilePage, profileStats, recommendationPage, deploymentPage] = await Promise.all([
+        getBehaviorProfiles({ limit: 50 }), getProfileStats(), getDeceptionRecommendations({ limit: 50 }), getSyntheticDeployments(),
       ]);
       setProfiles(profilePage.items || []);
       setStats(profileStats);
       setRecommendations(recommendationPage.items || []);
+      setDeployments(deploymentPage.items || []);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -337,6 +358,12 @@ function AttackerProfilesPanel() {
   }
 
   useEffect(() => { refresh(); }, []);
+
+  useEffect(() => {
+    const refreshProfiles = () => refresh();
+    window.addEventListener("dahin-profiles-updated", refreshProfiles);
+    return () => window.removeEventListener("dahin-profiles-updated", refreshProfiles);
+  }, []);
 
   async function recompute() {
     setBusy("recompute");
@@ -370,6 +397,26 @@ function AttackerProfilesPanel() {
     }
   }
 
+  async function activationAction(recommendation, action) {
+    setBusy(`${action}:${recommendation.id}`);
+    setError("");
+    setNotice("");
+    try {
+      if (action === "activate") {
+        const deployment = await activateSyntheticRecommendation(recommendation.id);
+        setNotice(`Validated synthetic bundle activated in the local decoy catalog (${deployment.decoy_ids.length} assets). No listener or network service was started.`);
+      } else {
+        await rollbackSyntheticDeployment(recommendation.deploymentId);
+        setNotice("Synthetic assets removed from the active local catalog; the deployment and rollback audit remain stored.");
+      }
+      await refresh();
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
   const categoryMax = Math.max(1, ...Object.values(data.categoryCounts).map((value) => Number(value) || 0));
   const clusterMax = Math.max(1, ...Object.values(data.clusterCounts).map((value) => Number(value) || 0));
   return (
@@ -391,7 +438,7 @@ function AttackerProfilesPanel() {
       <div className="profile-section-heading"><h3>Profile details</h3><span>{loading ? "Loading…" : `${data.profiles.length} shown`}</span></div>
       {loading ? <p className="live-empty">Loading profiles…</p> : data.profiles.length === 0 ? <p className="live-empty">No external sensor profiles yet. Ingest Zeek, Suricata, or Cowrie telemetry, train the synthetic model, then recompute.</p> : <div className="profile-list">{data.profiles.map((profile) => <details className="profile-card" key={profile.id}><summary><span><strong>{profile.category.replaceAll("_", " ")}</strong><small>{profile.sourceRef.slice(0, 16)}… · {profile.observations} observations · cluster {profile.cluster ?? "Unavailable"}</small></span><span className="anomaly-meter"><b>{profile.anomalyIndex === null ? "Unavailable" : profile.anomalyIndex.toFixed(2)}</b><i style={{ width: profile.anomalyIndex === null ? "0%" : `${profile.anomalyIndex * 100}%` }} /></span></summary><div className="profile-card-body"><p>Observed {new Date(profile.firstObserved).toLocaleString()} to {new Date(profile.lastObserved).toLocaleString()} · model {profile.modelVersion}</p><div className="feature-chip-list">{Object.entries(profile.features).filter(([, value]) => value !== 0).slice(0, 12).map(([name, value]) => <span key={name}>{name.replaceAll("_", " ")}: <b>{typeof value === "number" ? Number(value.toFixed?.(3) ?? value) : value}</b></span>)}</div><small>Feature importance is global to the synthetic classifier; it is explanatory context, not a per-event causal attribution.</small><ol>{profile.history.map((item, index) => <li key={`${profile.id}-${index}`}>{item.category.replaceAll("_", " ")} · {new Date(item.recorded_at).toLocaleString()}{item.changes?.length ? ` · ${item.changes.join(", ")}` : ""}</li>)}</ol></div></details>)}</div>}
       <div className="profile-section-heading"><h3>Adaptive deception recommendations</h3><span>Explicit review required</span></div>
-      {loading ? <p className="live-empty">Loading recommendations…</p> : data.recommendations.length === 0 ? <p className="live-empty">Recommendations will appear after profile recomputation.</p> : <div className="recommendation-list">{data.recommendations.map((item) => <article className="recommendation-card" key={item.id}><div className="recommendation-head"><div><span className="eyebrow">{item.category.replaceAll("_", " ")}</span><h4>{item.title}</h4></div><span className={`recommendation-state state-${item.status}`}>{item.status.replaceAll("_", " ")}</span></div><p>{item.rationale}</p><div className="recommendation-meta"><span>Strategy: <code>{item.strategy}</code></span><span>Scenario: {item.expectedScenario || "More evidence required"}</span></div>{item.evaluation && <div className="evaluation-evidence"><strong>Local evaluation: {item.evaluation.outcome}</strong><span>Scenarios: {item.evaluation.measured_scenarios.join(", ") || "Unavailable"}</span><span>Interactions: {item.evaluation.interactions_recorded ?? "Unavailable"} / {item.evaluation.interactions_attempted ?? "Unavailable"}</span><span>Decoys generated: {item.evaluation.generated_decoys ?? "Unavailable"} · duration: {item.evaluation.elapsed_seconds === null ? "Unavailable" : `${(item.evaluation.elapsed_seconds * 1000).toFixed(1)} ms`}</span><small>{item.evaluation.telemetry_coverage} {item.evaluation.false_positive_risk}</small></div>}<div className="recommendation-actions">{item.status !== "approved" && <button className="secondary-button" onClick={() => reviewAction(item, "evaluate")} disabled={busy !== ""}>{busy === `evaluate:${item.id}` ? "Evaluating…" : item.status === "evaluation_failed" ? "Retry evaluation" : "Evaluate locally"}</button>}{item.status === "evaluated" && item.evaluation?.outcome === "passed" && <button className="primary-button" onClick={() => reviewAction(item, "approve")} disabled={busy !== ""}>{busy === `approve:${item.id}` ? "Approving…" : "Approve recommendation"}</button>}</div><small className="recommendation-warning">Approval records workflow state only. It does not deploy a decoy, expose a service, execute commands, or block traffic.</small></article>)}</div>}
+      {loading ? <p className="live-empty">Loading recommendations…</p> : data.recommendations.length === 0 ? <p className="live-empty">Recommendations will appear after profile recomputation.</p> : <div className="recommendation-list">{data.recommendations.map((item) => { const deployment = deployments.find((row) => row.recommendation_id === item.id); return <article className="recommendation-card" key={item.id}><div className="recommendation-head"><div><span className="eyebrow">{item.category.replaceAll("_", " ")}</span><h4>{item.title}</h4></div><span className={`recommendation-state state-${item.status}`}>{item.status.replaceAll("_", " ")}</span></div><p>{item.rationale}</p><div className="recommendation-meta"><span>Strategy: <code>{item.strategy}</code></span><span>Scenario: {item.expectedScenario || "More evidence required"}</span></div>{item.evaluation && <div className="evaluation-evidence"><strong>Local evaluation: {item.evaluation.outcome}</strong><span>Scenarios: {item.evaluation.measured_scenarios.join(", ") || "Unavailable"}</span><span>Interactions: {item.evaluation.interactions_recorded ?? "Unavailable"} / {item.evaluation.interactions_attempted ?? "Unavailable"}</span><span>Decoys generated: {item.evaluation.generated_decoys ?? "Unavailable"} · duration: {item.evaluation.elapsed_seconds === null ? "Unavailable" : `${(item.evaluation.elapsed_seconds * 1000).toFixed(1)} ms`}</span><small>{item.evaluation.telemetry_coverage} {item.evaluation.false_positive_risk}</small></div>}<div className="recommendation-actions">{item.status !== "approved" && <button className="secondary-button" onClick={() => reviewAction(item, "evaluate")} disabled={busy !== ""}>{busy === `evaluate:${item.id}` ? "Evaluating…" : item.status === "evaluation_failed" ? "Retry evaluation" : "Evaluate locally"}</button>}{item.status === "evaluated" && item.evaluation?.outcome === "passed" && <button className="primary-button" onClick={() => reviewAction(item, "approve")} disabled={busy !== ""}>{busy === `approve:${item.id}` ? "Approving…" : "Approve recommendation"}</button>}{item.status === "approved" && item.evaluation?.outcome === "passed" && !deployment && <button className="primary-button" onClick={() => activationAction(item, "activate")} disabled={busy !== ""}>{busy === `activate:${item.id}` ? "Activating…" : "Activate synthetic bundle"}</button>}{deployment?.state === "active" && <button className="secondary-button" onClick={() => activationAction({ ...item, deploymentId: deployment.deployment_id }, "rollback")} disabled={busy !== ""}>{busy === `rollback:${item.id}` ? "Rolling back…" : "Rollback local catalog"}</button>}</div>{deployment && <div className="evaluation-evidence"><strong>Synthetic catalog state: {deployment.state.replaceAll("_", " ")}</strong><span>{deployment.decoy_ids.length} validated assets · bundle {deployment.bundle_id}</span><span>Actual loopback service: {getActualServiceState(deployment)}</span><small>{deployment.activation_scope}</small></div>}<small className="recommendation-warning">Approval alone does not activate assets. Separate activation adds inert synthetic records to this local API catalog only; no network listener, command execution, or traffic blocking occurs.</small></article>; })}</div>}
     </section>
   );
 }
@@ -515,6 +562,9 @@ function AuthenticatedApp({ onLogout, role }) {
   const [cowrieEvents, setCowrieEvents] = useState([]);
   const [cowrieLoading, setCowrieLoading] = useState(true);
   const [cowrieError, setCowrieError] = useState("");
+  const [sensorStatuses, setSensorStatuses] = useState([]);
+  const [sensorLoading, setSensorLoading] = useState(true);
+  const [sensorError, setSensorError] = useState("");
   const scenarioRows = useMemo(() => getScenarioMetricRows(evaluation), [evaluation]);
   const timelineRows = useMemo(() => getStrategyTimeline(evaluation), [evaluation]);
   const overall = evaluation?.overall;
@@ -555,6 +605,18 @@ function AuthenticatedApp({ onLogout, role }) {
     }
   }
 
+  async function refreshSensors() {
+    setSensorError("");
+    try {
+      const result = await getTelemetrySensors();
+      setSensorStatuses(result.items || []);
+    } catch (requestError) {
+      setSensorError(requestError.message);
+    } finally {
+      setSensorLoading(false);
+    }
+  }
+
   async function checkConnection() {
     setConnection("checking");
     try {
@@ -572,6 +634,7 @@ function AuthenticatedApp({ onLogout, role }) {
 
   useEffect(() => { refreshIncidents(); }, []);
   useEffect(() => { refreshCowrie(); }, []);
+  useEffect(() => { refreshSensors(); }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -585,6 +648,8 @@ function AuthenticatedApp({ onLogout, role }) {
       },
       onAlert: (alert) => mounted && setLiveAlerts((current) => prependUnique(current, alert, "alert_id")),
       onIncident: () => mounted && refreshIncidents(),
+      onProfiles: () => mounted && window.dispatchEvent(new Event("dahin-profiles-updated")),
+      onSensor: () => mounted && refreshSensors(),
       onCowrie: (event) => mounted && setCowrieEvents((current) => prependUnique(current, event, "event_id", 30)),
       onStatus: (status) => mounted && setLiveStatus(status),
     });
@@ -675,9 +740,9 @@ function AuthenticatedApp({ onLogout, role }) {
   return (
     <div className="app-shell">
       <aside className={`sidebar ${mobileNavOpen ? "sidebar-open" : ""}`} aria-label="Main navigation">
-        <a className="brand" href="#overview" aria-label="Decentralized AI Honeypot dashboard home">
+        <a className="brand" href="#overview" aria-label="DAHIN dashboard home">
           <span className="brand-mark"><Icon name="shield" size={23} /></span>
-          <span className="brand-copy"><strong>Decentralized AI</strong><small>HONEYPOT NETWORK</small></span>
+          <span className="brand-copy"><strong>DAHIN</strong><small>HONEYPOT NETWORK</small></span>
         </a>
         <div className="nav-label">WORKSPACE</div>
         <nav className="nav-links">
@@ -689,7 +754,7 @@ function AuthenticatedApp({ onLogout, role }) {
           <a className="nav-link" href="#runs" onClick={() => setMobileNavOpen(false)}><Icon name="runs" /><span>Run details</span></a>
         </nav>
         <div className="sidebar-bottom">
-          <div className="sidebar-status"><span className="mini-shield"><Icon name="shield" size={18} /></span><div><strong>Simulation mode</strong><small>Synthetic activity only</small></div></div>
+          <div className="sidebar-status"><span className="mini-shield"><Icon name="shield" size={18} /></span><div><strong>Offline experiments</strong><small>Synthetic scenarios; sensor feed separate</small></div></div>
           <a className="docs-link" href={docsUrl} target="_blank" rel="noreferrer">API documentation <Icon name="arrow" size={14} /></a>
         </div>
       </aside>
@@ -712,6 +777,7 @@ function AuthenticatedApp({ onLogout, role }) {
 
           <LiveTelemetryPanel events={liveEvents} alerts={liveAlerts} status={liveStatus} />
           <NetworkOperationsPanel />
+          <SensorHealthPanel sensors={sensorStatuses} loading={sensorLoading} error={sensorError} />
           <CowrieActivityPanel events={cowrieEvents} loading={cowrieLoading} error={cowrieError} />
           <IncidentPanel data={getIncidentDashboardData(incidentPage, incidentStats)} loading={incidentLoading} error={incidentError} onAction={actOnIncident} />
           <AttackerProfilesPanel />
@@ -779,11 +845,115 @@ function AuthenticatedApp({ onLogout, role }) {
               <ScenarioChart title="Event recording" subtitle="Recorded interactions / attempted" rows={[]} metric="eventRecordingRate" unit="%" color="#61c995" maxValue={1} />
             </div></div>
           </>}
-          <footer className="page-footer"><span>Decentralized AI Honeypot</span><span>Evaluation data is loaded from the configured API.</span><span>{evaluation ? `Updated ${new Date(evaluation.ended_at).toLocaleTimeString()}` : "No evaluation loaded"}</span></footer>
+          <footer className="page-footer"><span>DAHIN · Decentralized Adaptive Honeypot Intelligence Network</span><span>Evaluation data is loaded from the configured API.</span><span>{evaluation ? `Updated ${new Date(evaluation.ended_at).toLocaleTimeString()}` : "No evaluation loaded"}</span></footer>
         </div>
       </main>
     </div>
   );
+}
+
+export function PublicDemoDashboard({ initialSnapshot = null } = {}) {
+  const [snapshot, setSnapshot] = useState(initialSnapshot);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(initialSnapshot === null);
+  const [activeNav, setActiveNav] = useState("overview");
+
+  async function load() {
+    setLoading(true);
+    setError("");
+    try {
+      setSnapshot(await getPublicDemo());
+    } catch (loadError) {
+      setError(loadError.message || "The demo service is waking up. Try again shortly.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { load(); }, []);
+
+  useEffect(() => {
+    const syncActiveNav = () => setActiveNav(window.location.hash.slice(1) || "overview");
+    syncActiveNav();
+    window.addEventListener("hashchange", syncActiveNav);
+    return () => window.removeEventListener("hashchange", syncActiveNav);
+  }, []);
+
+  return <div className="app-shell public-demo-app">
+    <aside className="sidebar" aria-label="Public demo navigation">
+      <a className="brand" href="#overview" aria-label="DAHIN placement demonstration home"><span className="brand-mark"><Icon name="shield" size={23} /></span><span className="brand-copy"><strong>DAHIN</strong><small>HONEYPOT NETWORK</small></span></a>
+      <div className="nav-label">PUBLIC DEMONSTRATION</div>
+      <nav className="nav-links">{[
+        ["overview", "Overview", "chart"], ["sandbox", "Simulation Lab", "pulse"],
+        ["sandbox-telemetry", "Telemetry", "pulse"], ["sandbox-detection", "Alerts & Incidents", "shield"],
+        ["sandbox-profiles", "Behavior Analysis", "chart"], ["sandbox-deception", "Adaptive Deception", "layers"],
+        ["sandbox-comparison", "Strategy Comparison", "runs"], ["sandbox-intelligence", "Intelligence Exchange", "runs"],
+        ["research-evidence", "Research Evidence", "chart"],
+        ["verified-baseline", "Verified Lab Baseline", "chart"],
+      ].map(([id, label, icon]) => <a className={`nav-link${activeNav === id ? " active" : ""}`} aria-current={activeNav === id ? "location" : undefined} key={id} href={`#${id}`} onClick={() => setActiveNav(id)}><Icon name={icon} /><span>{label}</span></a>)}</nav>
+      <div className="sidebar-bottom"><div className="sidebar-status"><span className="mini-shield"><Icon name="shield" size={18} /></span><div><strong>Interactive sandbox</strong><small>Synthetic browser data</small></div></div></div>
+    </aside>
+    <main className="main-content" id="overview">
+      <header className="topbar"><div className="crumb"><span>Placement Edition</span><b>/</b><strong>Public demo</strong></div><div className="top-actions"><span className="connection-pill connection-connected"><span className="status-dot" />{loading ? "Loading" : error ? "Unavailable" : "Demo data"}</span></div></header>
+      <div className="page-wrap">
+        <section className="page-title-row"><div><div className="eyebrow">DAHIN · INTERACTIVE SECURITY SANDBOX — SYNTHETIC DATA</div><h1>Explore the honeypot network</h1><p>Run bounded scenarios and inspect their generated events, rule signals, profiles, and strategy outcomes.</p></div><a className="primary-button" href="#sandbox">Start Simulation Lab <span aria-hidden="true">→</span></a></section>
+        <InteractiveSandbox />
+        {snapshot && <div className="alert alert-success" role="note"><strong>{snapshot.label}</strong><span>{snapshot.notice}</span></div>}
+        {error && <div className="alert alert-error" role="alert"><strong>Demo service unavailable</strong><span>The backend may be starting after an idle period. {error}</span><button className="secondary-button" onClick={load} disabled={loading}>Retry</button></div>}
+        {loading && !snapshot && <section className="panel public-demo-empty"><p role="status">Loading the demonstration snapshot. A free backend may need time to wake.</p></section>}
+        {snapshot && <>
+          <section className="verified-baseline" id="verified-baseline" aria-labelledby="verified-baseline-title"><div className="baseline-title"><div><span className="eyebrow">PREVIOUSLY VERIFIED CONTROLLED LOCAL LAB BASELINE</span><h2 id="verified-baseline-title">Cowrie placement walkthrough results</h2><p>This is a published historical snapshot, separate from the current browser sandbox run.</p></div></div><div className="kpi-grid" aria-label="Verified local baseline metrics">{publicDemoMetrics(snapshot).map((item) => <KpiCard key={item.label} label={item.label} value={item.value} detail={item.detail} icon="pulse" />)}</div></section>
+
+          <section className="panel experiment-panel research-evidence-panel" id="research-evidence" aria-labelledby="research-evidence-title">
+            <div className="section-heading"><div><span className="eyebrow">SANITIZED, REPRODUCIBLE SUMMARIES</span><h2 id="research-evidence-title">Research evidence and limits</h2><p>Published aggregates are separate from the historical Cowrie lab snapshot and browser-local sandbox.</p></div></div>
+            <div className="experiment-mode-grid research-source-grid">
+              <article><h3>Public Cowrie dataset sample</h3><p><a href={snapshot.research.dataset_review.record_url} target="_blank" rel="noreferrer">{snapshot.research.dataset_review.name}</a> · {snapshot.research.dataset_review.license}</p><span><b>{snapshot.research.dataset_review.processed_sessions.toLocaleString()}</b> processed sessions</span><span><b>{snapshot.research.dataset_review.processed_events.toLocaleString()}</b> processed events</span><p>{snapshot.research.dataset_review.metrics_note}</p><small>SHA-256: <code>{snapshot.research.dataset_review.file_sha256}</code></small></article>
+              <article><h3>Synthetic model holdout</h3><p>{snapshot.research.synthetic_holdout.train_rows.toLocaleString()} train, {snapshot.research.synthetic_holdout.validation_rows.toLocaleString()} validation, and {snapshot.research.synthetic_holdout.test_rows.toLocaleString()} test rows; distinct fixed seeds.</p><div className="research-model-list">{snapshot.research.synthetic_holdout.candidates.map((candidate) => <span key={candidate.model}><b>{candidate.model.replaceAll("_", " ")}</b><small>Accuracy {Math.round(candidate.accuracy * 100)}% · macro F1 {Math.round(candidate.macro_f1 * 100)}% · macro FPR/FNR {Math.round(candidate.macro_false_positive_rate_ovr * 100)}%/{Math.round(candidate.macro_false_negative_rate_ovr * 100)}%</small></span>)}</div><p>{snapshot.research.synthetic_holdout.interpretation}</p><small>Exact vectors shared across train/validation, train/test, validation/test: {snapshot.research.synthetic_holdout.feature_overlap.train_validation_shared}/{snapshot.research.synthetic_holdout.feature_overlap.train_test_shared}/{snapshot.research.synthetic_holdout.feature_overlap.validation_test_shared}; label conflicts {snapshot.research.synthetic_holdout.feature_overlap.shared_label_conflicts}.</small></article>
+              <article><h3>Independent synthetic shift challenge</h3><p>{snapshot.research.synthetic_challenge.train_rows.toLocaleString()} training rows and {snapshot.research.synthetic_challenge.test_rows.toLocaleString()} challenge rows; {snapshot.research.synthetic_challenge.unique_test_feature_rows.toLocaleString()} distinct test feature rows. Challenge labels come from a latent dominant scenario.</p><div className="research-model-list">{snapshot.research.synthetic_challenge.candidates.map((candidate) => <span key={candidate.model}><b>{candidate.model.replaceAll("_", " ")}</b><small>Accuracy {Math.round(candidate.accuracy * 100)}% · macro F1 {(candidate.macro_f1 * 100).toFixed(1)}% · macro FPR/FNR {(candidate.macro_false_positive_rate_ovr * 100).toFixed(1)}%/{(candidate.macro_false_negative_rate_ovr * 100).toFixed(1)}%</small></span>)}</div><p>{snapshot.research.synthetic_challenge.interpretation}</p></article>
+            </div>
+            <div className="experiment-results"><h3>Paired static, adaptive, and closed-loop experiment</h3><p>Seed {snapshot.research.paired_experiment.seed} · {snapshot.research.paired_experiment.scenario_count} scenarios · {snapshot.research.paired_experiment.repetitions} repetitions · all results below are generated synthetic runs.</p>
+              <div className="experiment-table-wrap"><table aria-label="Paired synthetic strategy experiment results"><thead><tr><th>Mode</th><th>Completed</th><th>Detection coverage</th><th>FPR</th><th>FNR</th><th>Simulated engagement</th><th>Avg. processing</th></tr></thead><tbody>{snapshot.research.paired_experiment.modes.map((mode) => <tr key={mode.mode}><td>{mode.mode.replaceAll("_", " ")}</td><td>{mode.runs_completed}/{mode.runs_requested}</td><td>{mode.detection_coverage == null ? "Unavailable" : `${(mode.detection_coverage * 100).toFixed(1)}%`}</td><td>{mode.false_positive_rate == null ? "Unavailable" : `${(mode.false_positive_rate * 100).toFixed(1)}%`}</td><td>{mode.false_negative_rate == null ? "Unavailable" : `${(mode.false_negative_rate * 100).toFixed(1)}%`}</td><td>{mode.simulated_engagement_rate == null ? "Unavailable" : `${(mode.simulated_engagement_rate * 100).toFixed(1)}%`}</td><td>{mode.average_event_processing_ms == null ? "Unavailable" : `${mode.average_event_processing_ms.toFixed(2)} ms`}</td></tr>)}</tbody></table></div>
+              <p className="profile-note">{snapshot.research.paired_experiment.interpretation} Engagement and session duration are simulated assumptions, not observed attacker behavior.</p>
+              <div className="experiment-table-wrap"><table aria-label="Paired synthetic experiment uncertainty"><thead><tr><th>Measure</th><th>Comparison (right minus left)</th><th>Paired delta</th><th>Scenario-cluster 95% interval</th></tr></thead><tbody>{snapshot.research.paired_experiment.paired_contrasts.map((contrast) => <tr key={`${contrast.metric}-${contrast.comparison}`}><td>{contrast.metric.replaceAll("_", " ")}</td><td>{contrast.comparison.replaceAll("_", " → ")}</td><td>{(contrast.mean_delta * 100).toFixed(1)} pp</td><td>{(contrast.ci_95_low * 100).toFixed(1)} to {(contrast.ci_95_high * 100).toFixed(1)} pp</td></tr>)}</tbody></table></div>
+              <p className="profile-note">For engagement, adaptive → closed loop is closed-loop minus adaptive: 20% − 30% = −10.0 pp (95% interval −28.0 to +4.0 pp). The interval includes zero.</p>
+            </div>
+            <div className="replication-evidence" data-testid="replication-evidence">
+              <div className="section-heading"><div><span className="eyebrow">LIVE BACKEND PROCESS TESTS · SIGNED RECORDS</span><h3>Verified localhost replication experiments</h3><p>Separate node processes, stores, and generated test keys. These are backend signed-transfer demonstrations; they are distinct from the browser-only simulated exchange below.</p></div></div>
+              <div className="experiment-table-wrap"><table aria-label="Verified three, four, and five node signed replication results"><thead><tr><th>Nodes</th><th>Run</th><th>Pending imports</th><th>Duplicate</th><th>Tamper</th><th>Downtime / recovery</th><th>Untrusted key</th><th>Transfer samples (ms)</th></tr></thead><tbody>{snapshot.research.node_replication_runs.map((item) => <tr key={item.node_count}><th scope="row">{item.node_count}</th><td>{item.result}</td><td>{item.trusted_imports_pending}</td><td>{item.duplicate_delivery_idempotent ? "idempotent" : "not verified"}</td><td>{item.tampered_record_rejected ? "rejected" : "not verified"}</td><td>{item.downtime_detected && item.restart_recovery_passed ? "detected; recovered" : "not verified"}</td><td>{item.untrusted_publisher_rejected === null ? "not measured" : item.untrusted_publisher_rejected ? "rejected" : "not rejected"}</td><td>{item.transfer_latency_samples_ms.map((latency) => latency.toFixed(3)).join(" / ")}</td></tr>)}</tbody></table></div>
+              <p className="profile-note">One local run per topology. Timings are machine-specific localhost observations, not multi-machine availability or service-level objectives. No consensus is implemented.</p>
+            </div>
+          </section>
+
+          <section className="panel live-telemetry-panel" id="telemetry" aria-label="Previously verified local baseline telemetry and alerts">
+            <div className="section-heading"><div><span className="eyebrow">SYNTHETIC SAMPLE</span><h2>Telemetry &amp; security alerts</h2><p>Curated, bounded examples. No live sensor ingestion is enabled here.</p></div><span className="incident-total">{snapshot.telemetry.length} event examples</span></div>
+            <div className="live-feed-grid"><div className="live-feed-column"><h3>Recent telemetry</h3><ul className="live-event-list">{snapshot.telemetry.map((event, index) => <li key={`${event.event_type}-${index}`}><span className={`severity-dot severity-${event.severity}`} /><div><strong>{event.event_type}</strong><small>{event.source_system} · {new Date(event.timestamp).toLocaleString()}</small><small>{event.summary}</small></div><span className="live-severity">{event.severity}</span></li>)}</ul></div>
+              <div className="live-feed-column alert-feed-column"><h3>Alert examples</h3><ul className="live-event-list">{snapshot.alerts.map((alert, index) => <li key={`${alert.rule}-${index}`}><span className={`severity-dot severity-${alert.severity}`} /><div><strong>{alert.rule}</strong><small>{alert.source_system} · {new Date(alert.timestamp).toLocaleString()}</small><small>{alert.summary}</small></div><span className="live-severity">{alert.severity}</span></li>)}</ul></div></div>
+          </section>
+
+          <section className="panel cowrie-panel" aria-label="Controlled local Cowrie SSH activity"><div className="section-heading"><div><span className="eyebrow">CONTROLLED LOCAL COWRIE RUN · AGGREGATE ONLY</span><h2>SSH honeypot activity</h2><p>Counts reproduce the verified local run using invented credentials. Sample summaries are sanitized; credentials, commands, and file contents are absent.</p></div></div>
+            <div className="incident-counts"><span><strong>{snapshot.cowrie.failed_logins}</strong>failed logins</span><span><strong>{snapshot.cowrie.successful_logins}</strong>successful emulated logins</span><span><strong>{snapshot.cowrie.session_events}</strong>session events</span><span><strong>{snapshot.cowrie.command_attempts}</strong>command attempts</span></div>
+            <ul className="incident-list">{snapshot.cowrie.events.map((event, index) => <li className="incident-item" key={`${event.event_type}-${index}`}><div className="incident-main"><span className="severity-dot severity-low" /><div><strong>{event.summary}</strong><small>{event.event_type} · {new Date(event.timestamp).toLocaleString()}</small></div></div></li>)}</ul>
+          </section>
+
+          <section className="panel incident-panel" id="incidents" aria-label="Synthetic incidents"><div className="section-heading"><div><span className="eyebrow">RULE-BASED CORRELATION</span><h2>Incidents</h2><p>Confidence represents rule evidence, not probability of compromise.</p></div><span className="incident-total">{snapshot.incidents.length} example</span></div>
+            <ul className="incident-list">{snapshot.incidents.map((incident, index) => <li className="incident-item" key={`${incident.status}-${index}`}><div className="incident-main"><span className={`severity-dot severity-${incident.severity}`} /><div><strong>{incident.severity} · {incident.status}</strong><small>{Math.round(incident.confidence * 100)}% rule evidence · {new Date(incident.observed_at).toLocaleString()}</small></div></div><ul className="incident-evidence">{incident.evidence.map((evidence) => <li key={evidence}>{evidence}</li>)}</ul><div className="incident-tags">{incident.rules.map((rule) => <code key={rule}>{rule}</code>)}{incident.sensors.map((sensor) => <span key={sensor}>{sensor}</span>)}</div></li>)}</ul>
+          </section>
+
+          <section className="panel behavior-panel" aria-label="Controlled local behavior profile result"><div className="section-heading"><div><span className="eyebrow">PRECOMPUTED CONTROLLED LOCAL RESULT</span><h2>Attacker behavior profile</h2><p>This aggregate came from the verified invented-credential Cowrie lab run. The model was trained on synthetic data; the predicted category does not establish intent.</p></div></div>
+            <div className="classification-caveat"><strong>Historical output, not the corrected current decision.</strong> The archived successful-emulated-login sample was labeled Authentication Probing. The current evidence gate would abstain to <code>unknown</code> because the sample has zero failed logins.</div>
+            <div className="profile-list">{snapshot.profiles.map((profile, index) => <article className="profile-card" key={`${profile.classification}-${index}`}><div className="profile-card-body"><div className="recommendation-head"><div><span className="eyebrow">{profile.observations} observations</span><h3>{profile.classification.replaceAll("_", " ")}</h3></div><span className="recommendation-state">cluster {profile.cluster}</span></div><div className="incident-counts"><span><strong>{profile.anomaly_index.toFixed(3)}</strong>anomaly index</span><span><strong>{profile.model_version}</strong>model</span></div><p className="profile-note">{profile.provenance} {profile.basis}</p></div></article>)}</div>
+          </section>
+
+          <section className="panel behavior-panel" id="recommendations" aria-label="Synthetic deception recommendations"><div className="section-heading"><div><span className="eyebrow">EXPLICIT REVIEW WORKFLOW</span><h2>Adaptive deception recommendations</h2><p>Approval is a recorded state only. The public demo cannot evaluate or approve recommendations.</p></div></div>
+            <div className="recommendation-list">{snapshot.recommendations.map((item, index) => <article className="recommendation-card" key={`${item.strategy}-${index}`}><div className="recommendation-head"><div><span className="eyebrow">{item.category.replaceAll("_", " ")}</span><h3>{item.title}</h3></div><span className={`recommendation-state state-${item.status}`}>{item.status}</span></div><p>{item.summary}</p><div className="recommendation-meta"><span>Strategy: <code>{item.strategy}</code></span></div>{item.evaluation && <div className="evaluation-evidence"><strong>Local synthetic evaluation: {item.evaluation.outcome}</strong><span>Interactions: {item.evaluation.interactions_recorded} / {item.evaluation.interactions_attempted}</span><span>Decoys generated: {item.evaluation.generated_decoys} · duration: {item.evaluation.elapsed_ms.toFixed(1)} ms</span><small>{item.evaluation.provenance} · {item.evaluation.observed_at}</small></div>}<small className="recommendation-warning">No decoy is deployed and no network control is changed.</small></article>)}</div>
+          </section>
+
+          <section className="panel network-operations-panel" id="intelligence" aria-label="Strategy intelligence exchange"><div className="section-heading"><div><span className="eyebrow">REPLICATION PROTOTYPE</span><h2>Decentralized intelligence</h2><p>{snapshot.intelligence.note}</p></div><span className="recommendation-state">{snapshot.intelligence.public_demo_peer_state.replaceAll("_", " ")}</span></div><p className="network-dashboard-note">Signed strategy and threat-intelligence exchange is demonstrated in isolated local nodes. This public service has no active peer links or consensus network.</p></section>
+        </>}
+        <footer className="page-footer"><span>DAHIN · Decentralized Adaptive Honeypot Intelligence Network</span><span>Public snapshot is read-only; sandbox actions stay in this browser</span><span>Snapshot refreshed {snapshot ? new Date(snapshot.updated_at).toLocaleString() : "when available"}</span></footer>
+      </div>
+    </main>
+  </div>;
 }
 
 function AdminSessionGate() {
@@ -838,5 +1008,5 @@ function AdminSessionGate() {
 }
 
 export default function App() {
-  return <AdminSessionGate />;
+  return import.meta.env.VITE_PUBLIC_DEMO === "true" ? <PublicDemoDashboard /> : <AdminSessionGate />;
 }
