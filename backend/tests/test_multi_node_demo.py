@@ -36,7 +36,9 @@ def test_live_multi_node_fanout_reject_invalid_and_recover(node_count):
     assert result["tampered_delivery_http_status"] == 400
     assert result["untrusted_publisher_http_status"] == (403 if node_count > 3 else None)
     assert result["offline_peer_status"] == "unavailable"
-    assert result["publisher_local_record_count_while_peer_offline"] == 1
+    assert result["publisher_local_record_count_while_peer_offline"] == result[
+        "publisher_expected_local_record_count_while_peer_offline"
+    ]
     assert result["post_restart_delivery"] == "stored"
     assert result["post_restart_import_state"] == "pending"
     assert result["publisher_key_materials_unique"] is True

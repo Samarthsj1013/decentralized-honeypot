@@ -122,3 +122,39 @@ operational data. No deployment or rollback occurred in this verification.
   deploy decoys or enforce policy.
 - Operational identity, MFA, distributed availability, and live Zeek/Suricata
   verification remain absent.
+
+## Real-time operational prototype update (2026-12-23)
+
+The latest local verification supersedes earlier Docker/sensor/browser blockers
+for the scoped Windows loopback prototype. Cowrie, Zeek, and Suricata generated
+and forwarded fresh controlled events; Playwright verified the authenticated
+dashboard and sensor-to-DOM timing; sensor/backend/follower restart recovery
+passed. Backend 444/444 and frontend 32/32 passed, and the production build
+succeeded. Measurements and boundaries are recorded in
+[`REALTIME_BENCHMARK_REPORT.md`](REALTIME_BENCHMARK_REPORT.md).
+
+This does not establish operational public deployment. Peer-process recovery
+without an explicit node configuration and live decoy activation against the
+running operator setup were not exercised; isolated 3/4/5-node replication and
+loopback-decoy lifecycle tests passed in the full suite. CPU/RSS and
+long-duration capacity remain unmeasured. Do not claim production-grade
+security, real-world ML accuracy, consensus, or a multi-machine operational
+network. No commit, push, or deployment was made.
+
+## Final closure supersession (2026-12-24)
+
+The two operator checks described as outstanding above have since passed: a
+four-process localhost peer transfer/recovery demonstration and a reversible
+loopback synthetic-decoy activation through the running operator API. A
+fresh isolated manager environment also passed setup, API/UI startup,
+health/ledger verification, and shutdown. The five-minute benchmark and
+12-sample browser latency measurements are documented in
+[`REALTIME_BENCHMARK_REPORT.md`](REALTIME_BENCHMARK_REPORT.md). Final tests
+were 444 backend passed with one existing deprecation warning, 32 frontend
+passed, and production build passed.
+
+This closes the scoped local prototype checks only. The recruiter-facing
+public demo, academic prototype, and operational security platform have
+different readiness thresholds; this record does not authorize or claim a
+public operational deployment, production security, real-world model
+effectiveness, multi-machine availability, or consensus.

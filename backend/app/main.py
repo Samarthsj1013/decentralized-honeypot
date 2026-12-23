@@ -29,6 +29,15 @@ app = FastAPI(
     version="0.1.0",
 )
 
+@app.middleware("http")
+async def api_access_control(request, call_next):
+    return await authorize_api_request(request, call_next)
+
+
+# Register CORS after the authorization middleware so it becomes the outer
+# middleware layer. Credentialed 401/403 responses then retain the exact
+# allowed origin header and the browser can distinguish auth failures from a
+# network/CORS failure during session bootstrap.
 cors_origins = configured_cors_origins()
 app.add_middleware(
     CORSMiddleware,
@@ -37,11 +46,6 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Accept", "Authorization", "Content-Type", "X-CSRF-Token"],
 )
-
-
-@app.middleware("http")
-async def api_access_control(request, call_next):
-    return await authorize_api_request(request, call_next)
 
 app.include_router(honeypot_router)
 app.include_router(auth_router)

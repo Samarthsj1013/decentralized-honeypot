@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -27,6 +28,15 @@ class CowrieRunSummary:
     event_type_counts: Counter = field(default_factory=Counter)
     failed_offset: int | None = None
     error: str | None = None
+    retryable: bool = False
+
+
+class ForwardingError(RuntimeError):
+    """Safe API forwarding error with a retry hint for the local follower."""
+
+    def __init__(self, message: str, *, retryable: bool) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -74,11 +84,48 @@ def _post_event(api_url: str, token: str, event) -> bool:
                     payload = None
                 if isinstance(payload, dict) and payload.get("duplicate") is True:
                     return True
-            raise RuntimeError(f"telemetry API returned unexpected HTTP {response.status}")
+            raise ForwardingError(
+                f"telemetry API returned unexpected HTTP {response.status}",
+                retryable=response.status == 429 or response.status >= 500,
+            )
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"telemetry API rejected the event (HTTP {exc.code}); cursor was not advanced") from None
+        raise ForwardingError(
+            f"telemetry API responded with HTTP {exc.code}; cursor was not advanced",
+            retryable=exc.code == 429 or exc.code >= 500,
+        ) from None
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"could not reach the configured telemetry API ({type(exc.reason).__name__}); cursor was not advanced") from None
+        raise ForwardingError(
+            f"could not reach the configured telemetry API ({type(exc.reason).__name__}); cursor was not advanced",
+            retryable=True,
+        ) from None
+
+
+def _post_sensor_heartbeat(api_url: str, token: str, sensor_id: str) -> bool:
+    request = urllib.request.Request(
+        api_url + "/api/v1/telemetry/sensors/heartbeat",
+        data=json.dumps({"source_system": "cowrie", "sensor_id": sensor_id}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        with opener.open(request, timeout=10) as response:
+            if response.status == 200:
+                return True
+            raise ForwardingError(
+                f"sensor heartbeat returned unexpected HTTP {response.status}",
+                retryable=response.status == 429 or response.status >= 500,
+            )
+    except urllib.error.HTTPError as exc:
+        raise ForwardingError(
+            f"sensor heartbeat responded with HTTP {exc.code}",
+            retryable=exc.code == 429 or exc.code >= 500,
+        ) from None
+    except urllib.error.URLError as exc:
+        raise ForwardingError(
+            f"sensor heartbeat could not reach the configured API ({type(exc.reason).__name__})",
+            retryable=True,
+        ) from None
 
 
 def process_file(
@@ -89,6 +136,7 @@ def process_file(
     token: str | None,
     cursor_path: Path,
     dry_run: bool = False,
+    start_at_end: bool = False,
     post_event=_post_event,
 ) -> CowrieRunSummary:
     api_url = _validated_api_url(api_url)
@@ -106,6 +154,8 @@ def process_file(
         "sensor_id": sensor_id, "offset": 0,
     }
     if cursor_path.exists():
+        if start_at_end:
+            raise ValueError("--start-at-end is only valid when creating a new cursor")
         try:
             stored = json.loads(cursor_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -123,6 +173,11 @@ def process_file(
     else:
         cursor["prefix_length"] = min(file_size, 4096)
         cursor["prefix_sha256"] = _file_prefix(resolved, cursor["prefix_length"])
+        if start_at_end:
+            if dry_run:
+                raise ValueError("--start-at-end cannot be combined with dry-run")
+            cursor["offset"] = file_size
+            _save_cursor(cursor_path, cursor)
     offset = cursor.get("offset")
     if type(offset) is not int or offset < 0 or offset > file_size:
         raise ValueError("log is shorter than its saved cursor or the cursor offset is invalid; use a new cursor after verifying rotation")
@@ -163,6 +218,7 @@ def process_file(
             except Exception as exc:
                 summary.failed_offset = record_offset
                 summary.error = str(exc)
+                summary.retryable = isinstance(exc, ForwardingError) and exc.retryable
                 break
             if duplicate:
                 summary.duplicates += 1
@@ -181,30 +237,97 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--token-env", default="HONEYPOT_TELEMETRY_INGEST_TOKEN", help="Environment variable containing the bearer token")
     parser.add_argument("--cursor-file", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--follow",
+        action="store_true",
+        help="Poll an append-only local log file and forward new complete lines until interrupted",
+    )
+    parser.add_argument("--poll-interval", type=float, default=2.0)
+    parser.add_argument("--start-at-end", action="store_true", help="Create a fresh cursor at EOF and leave earlier log records unprocessed")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     token = os.getenv(args.token_env) if args.token_env else None
-    try:
-        summary = process_file(
-            args.log_file, api_url=args.api_url, sensor_id=args.sensor_id,
-            token=token, cursor_path=args.cursor_file, dry_run=args.dry_run,
-        )
-    except Exception as exc:
-        print(f"Cowrie ingestion stopped: {exc}", file=sys.stderr)
+    if args.poll_interval < 0.25 or args.poll_interval > 60:
+        print("Cowrie ingestion stopped: poll interval must be 0.25 to 60 seconds", file=sys.stderr)
         return 2
-    print(json.dumps({
-        "dry_run": summary.dry_run,
-        "records_read": summary.records_read,
-        "accepted": summary.accepted,
-        "duplicates": summary.duplicates,
-        "event_type_counts": dict(sorted(summary.event_type_counts.items())),
-        "failed_offset": summary.failed_offset,
-        "error": summary.error,
-    }, sort_keys=True))
-    return 1 if summary.error else 0
+    if args.follow and args.dry_run:
+        print("Cowrie ingestion stopped: --dry-run cannot be combined with --follow", file=sys.stderr)
+        return 2
+    if args.start_at_end and args.dry_run:
+        print("Cowrie ingestion stopped: --start-at-end cannot be combined with --dry-run", file=sys.stderr)
+        return 2
+
+    totals = CowrieRunSummary(dry_run=args.dry_run)
+    retry_delay = args.poll_interval
+    start_at_end = args.start_at_end
+    try:
+        while True:
+            try:
+                summary = process_file(
+                    args.log_file, api_url=args.api_url, sensor_id=args.sensor_id,
+                    token=token, cursor_path=args.cursor_file, dry_run=args.dry_run,
+                    start_at_end=start_at_end,
+                )
+                start_at_end = False
+            except Exception as exc:
+                print(f"Cowrie ingestion stopped: {exc}", file=sys.stderr)
+                return 2
+            totals.records_read += summary.records_read
+            totals.accepted += summary.accepted
+            totals.duplicates += summary.duplicates
+            totals.event_type_counts.update(summary.event_type_counts)
+            totals.failed_offset = summary.failed_offset
+            totals.error = summary.error
+            totals.retryable = summary.retryable
+            if summary.error:
+                print(json.dumps({
+                    "records_read": summary.records_read,
+                    "accepted": summary.accepted,
+                    "duplicates": summary.duplicates,
+                    "failed_offset": summary.failed_offset,
+                    "error": summary.error,
+                    "retryable": summary.retryable,
+                }, sort_keys=True), flush=True)
+                if not args.follow or not summary.retryable:
+                    return 3 if summary.retryable else 1
+                time.sleep(retry_delay)
+                retry_delay = min(max(retry_delay * 2, args.poll_interval), 30.0)
+                continue
+            heartbeat_status = "not_sent" if args.dry_run else "unavailable"
+            if not args.dry_run:
+                try:
+                    _post_sensor_heartbeat(api_url=args.api_url, token=token or "", sensor_id=args.sensor_id)
+                    heartbeat_status = "accepted"
+                except ForwardingError as exc:
+                    print(f"Cowrie sensor heartbeat unavailable: {exc}", file=sys.stderr)
+            retry_delay = args.poll_interval
+            print(json.dumps({
+                "follow": args.follow,
+                "dry_run": totals.dry_run,
+                "sensor_heartbeat": heartbeat_status,
+                "records_read": totals.records_read,
+                "accepted": totals.accepted,
+                "duplicates": totals.duplicates,
+                "event_type_counts": dict(sorted(totals.event_type_counts.items())),
+                "failed_offset": None,
+                "error": None,
+            }, sort_keys=True), flush=True)
+            if not args.follow:
+                return 0
+            time.sleep(args.poll_interval)
+    except KeyboardInterrupt:
+        print(json.dumps({
+            "follow": True,
+            "stopped": True,
+            "records_read": totals.records_read,
+            "accepted": totals.accepted,
+            "duplicates": totals.duplicates,
+            "event_type_counts": dict(sorted(totals.event_type_counts.items())),
+        }, sort_keys=True), flush=True)
+        return 0
 
 
 if __name__ == "__main__":

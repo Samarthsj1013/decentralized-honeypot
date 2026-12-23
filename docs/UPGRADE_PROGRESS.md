@@ -1,5 +1,25 @@
 # DAHIN Upgrade Progress
 
+## Final live-acceptance closeout (2026-12-23)
+
+Recovered Docker access with the approved local execution context and
+completed the three-sensor/browser/restart workflow. Actual final results are
+in `REALTIME_FINAL_ACCEPTANCE.md`, `REALTIME_TEST_REPORT.md`, and
+`REALTIME_BENCHMARK_REPORT.md`; key totals: 444 backend tests passed (one
+existing warning), 32 frontend tests passed, production build passed, and the
+integrated live harness reported 17 PASS / 0 FAIL / 0 BLOCKED / 3 NOT RUN.
+Fresh Cowrie/Zeek/Suricata records and heartbeats, authenticated responsive
+dashboard rendering, persistent cursor recovery, duplicate idempotency, and
+ledger integrity were demonstrated locally.
+
+The benchmark exposed an SSE timing bug from pre-request stream replays. The
+collector now ignores stale matching IDs and only times delivery of newly
+accepted events; the regression and full backend suite pass. Benchmark
+resource usage is unavailable because `psutil` is absent, and the observed
+30-second controlled burst must not be presented as capacity/effectiveness.
+No public services were deployed; existing user-managed services are left
+running. Git remains uncommitted and unpushed.
+
 ## Release and working-tree preservation
 
 - Initial research work began on local branch `dain-upgrade`, at the then
@@ -325,3 +345,183 @@
 - Current working branch remains `dain-upgrade`; no commit, push, merge, or
   deployment was made. `main` and `v1.0.0` remain untouched. The temporary
   browser evidence, build, and pytest stores are outside the repository.
+
+## Real-time operational increment (2026-12-03)
+
+Implementation moved to the local `dahin-realtime-ops` branch, based on
+`1c6d5eaf72556c373df7cf0c204a1494f5054169`. `main` and the historical
+`v1.0.0` release remain untouched. No release operation was authorized or
+performed.
+
+- Added the Cowrie follow CLI mode and loopback-only PowerShell container-log
+  follower, including persistent cursors, transient retry, and fail-closed
+  rotation/truncation detection.
+- A controlled local probe ran inside the existing Cowrie container and
+  produced 15 normalized Cowrie records. The adapter accepted 15; a new-cursor
+  replay returned 15 duplicates. The temporary API recorded 15 ledger rows,
+  one profile (synthetic model `attacker-profile-synthetic-v1`, 15
+  observations), one rule-based repeated-session incident, and no alert for
+  successful emulated logins. Missing ingestion token returned 401.
+- A second probe exercised the PowerShell polling wrapper, which forwarded 15
+  additional records. The isolated store held 30 Cowrie events and verified
+  30 ledger entries. A preceding attempt detected a changed source-log prefix
+  and stopped without advancing the cursor; this is safe detection, not
+  automatic rotation recovery.
+- Added opt-in profile recomputation after the threshold, a default
+  10-second per-source cooldown, and a bounded persisted analysis status.
+  Added explicit synthetic catalog activation and rollback after evaluation
+  and approval; this does not start a real service.
+- Added configured-peer polling worker with idempotent skip/retry behavior.
+  Its unit tests pass. A three-node signed localhost demo passed with separate
+  stores/keys, pending import, duplicate/tamper checks, downtime and restart
+  recovery. The demo measures direct transfers, not a live worker polling
+  loop; no consensus claim.
+- Focused post-cooldown telemetry tests: 16 passed, 1 existing warning. The
+  earlier full suite before the cooldown adjustment: 414 passed, 0 failed, 0
+  skipped, 1 warning. Frontend: 30 passed; production build: successful.
+  Final full backend rerun and final diff verification are pending.
+- Zeek/Suricata live sensing and packet visibility, browser visual review,
+  sensor heartbeat/status, event loss/latency measurement, actual decoy
+  listeners, and any public deployment remain incomplete/unverified.
+
+The authoritative task-specific status and reproduction material is in the
+`REALTIME_*.md` files. Do not treat the older research milestone counts above
+as results for this operational increment.
+
+## Real-time upgrade verification checkpoint (2026-12-04)
+
+This supersedes the real-time increment's earlier pending full-suite statement
+above; those lines remain as the historical state at the time they were
+written. On the current `dahin-realtime-ops` working tree, a fresh source-only
+backend copy verified and preserved `cowrie_events.jsonl` (1298 bytes),
+`suricata_eve.jsonl` (2145 bytes), and `zeek_conn.log` (590 bytes), then ran
+the complete suite: **415 passed, 0 failed, 0 skipped, 1 existing
+Starlette/httpx deprecation warning in 210.73s** before the heartbeat auth
+fix. The final complete suite after that fix and an explicit sensor-listing
+auth assertion returned **415 passed, 0 failed, 0 skipped, 1 existing
+warning in 211.37s**. Frontend tests passed
+**31/31** and the Vite 6.4.5 production build passed with the operational API
+configuration, output outside the repository.
+
+Sensor heartbeat persistence/status was added after the initial checkpoint:
+the bounded authenticated API/storage behavior, Cowrie CLI status handling,
+and frontend SSE refresh are covered by tests. An isolated API check replayed
+30 existing Cowrie records through the current CLI: all 30 were accepted and
+the CLI's authenticated heartbeat appeared as `recent` in the sensor registry
+(count 1). No additional SSH probe was run. Operational dashboard visual
+rendering remains unverified. Docker context `desktop-linux`, Engine
+29.9.3, and the existing Cowrie container (`Up 17 hours`) were observed in a
+read-only check. Zeek/Suricata executables were unavailable. No backend or
+frontend process was listening on ports 8000/5173/18543/18544 at initial
+inspection; the later temporary API on 18487 was stopped. `main` and peeled
+`v1.0.0` still resolve to
+`ea5b214a5a13061984bfd5533c48f0207ffc6b6c`; no release operation occurred.
+
+The current gate is manual visual acceptance of the sensor panel and any
+future Zeek/Suricata live validation, not backend/frontend regression; the
+2026-12-04 `git diff --check` passed. Do not claim Zeek/Suricata live
+integration, event-loss/latency measurement,
+automatic decoy service deployment, production readiness, or consensus.
+
+## Final real-time acceptance rerun (2026-12-04)
+
+This supersedes the earlier pending-gate statement immediately above. The
+current branch is `dahin-realtime-ops`. A stale multi-node assertion expected
+one publisher-local record after the polling-worker scenario added a second;
+the test now compares observed count to the scenario's explicit expected
+count and still requires the peer-offline state and local retention.
+
+- Fresh source-only backend run: **416 passed, 0 failed, 0 skipped, 1
+  Starlette/httpx warning in 237.01s**. All three required parser fixtures
+  were verified byte-for-byte before pytest.
+- Focused node demo/sync-worker checks: **6 passed in 115.62s**.
+- Frontend: **31 passed**; production build succeeded (Vite 6.4.5, 35 modules,
+  output in `%TEMP%`).
+- Three-, four-, and five-node localhost polling demonstrations passed with
+  temporary independent stores and keys. Single-run worker wall times were
+  ~4.1s, ~3.7s, and ~4.4s; no sustained performance or loss measurements were
+  collected.
+- A fresh controlled Cowrie probe yielded 15 accepted records from an updated
+  log snapshot in an isolated API. Continuous Docker log copying was blocked
+  for the current execution identity by named-pipe access denial.
+- Isolated API health and Vite root returned HTTP 200. Browser visual review
+  remained blocked because the browser host was unavailable and the native
+  Chrome bridge could not activate the minimized window.
+- Live Zeek/Suricata, an actual decoy listener deployment, sustained
+  performance/resource instrumentation, and complete sensor/API restart
+  recovery remain incomplete. See `docs/REALTIME_FINAL_ACCEPTANCE.md`; full
+  operational acceptance remains NO-GO.
+## Interrupted-session continuation (2026-12-05)
+
+- Recovered the `dahin-realtime-ops` working branch and preserved all existing
+  modifications, backup files, `test-event.json`, research artifacts, and
+  public-demo files. No branch or release operation occurred.
+- Fixed two demonstrated issues: existing sensor data directories now use
+  the resolved user SID in ACL validation; the opt-in isolated HTTP listener
+  renders the approved generated synthetic asset with escaping and strict
+  bounds instead of only a generic page. Bundle identity safety markers are
+  validated according to their actual asset schema.
+- Final isolated backend suite: **432 passed, 0 failed, 0 skipped, 1
+  deprecation warning, 271.32s**. Focused listener/API/benchmark suite:
+  **14 passed, 1 warning, 48.65s**. Frontend code did not change; most recent
+  frontend test/build results remain the existing 31 tests and Vite build.
+- Live Cowrie: Docker Engine 29.9.3 and the existing un-published-port Cowrie
+  container were reachable through the authorized local context. The bounded
+  probe created three local SSH sessions. The authenticated follower advanced
+  its cursor and API/ledger evidence was observed in an isolated runtime. A
+  same-origin backend/follower restart test confirmed persistence and cursor
+  resume; a different API origin was rejected without cursor movement.
+- API restart persistence for fixture-backed inputs restored Cowrie summaries,
+  one incident, one profile, and a valid 23-entry ledger. Separate fixture
+  forwarding generated one Suricata alert and one correlated incident; those
+  are expressly synthetic fixture events.
+- One-batch fixture metrics and browser limitation are recorded in
+  `REALTIME_TEST_REPORT.md`; headless Chrome and Edge failed before rendering
+  because GPU processes were unavailable. Zeek/Suricata live integrations and
+  manual/dashboard visual verification are still not complete.
+# Final real-time closure verification (2026-12-22)
+
+- On `dahin-realtime-ops`, reran the full backend suite from a fresh
+  source-only copy: **439 passed, 0 failed, 0 skipped, 1 warning in 222.94s**.
+  All three required telemetry fixtures, including `zeek_conn.log`, were
+  checked in the copy before pytest. No live DB/key or backup was copied.
+- Frontend: **32 passed, 0 failed, 0 skipped**. Vite 6.4.5 production build
+  passed with `VITE_PUBLIC_DEMO=false` and
+  `VITE_API_BASE_URL=http://127.0.0.1:8000/api/v1` into `%TEMP%`.
+- In fresh isolated local state, the lifecycle manager completed setup, core
+  start, authenticated verification, backend-only restart, second
+  verification, and safe stop. It stopped its recorded API and frontend
+  listeners. PowerShell execution-policy bypass was process-scoped only.
+- Playwright acceptance report passed local dashboard rendering, desktop/mobile
+  checks, console and loopback request-origin checks. Its genuine
+  sensor-to-browser timing item remained blocked because the runner had no
+  live sensor event. The separate 157 ms API-origin SSE observation is not a
+  sensor latency result.
+- Remaining operational blockers: Docker Engine unavailable to this execution
+  identity; no native/live Zeek or Suricata; no three-sensor restart-recovery
+  or sustained genuine-sensor benchmark. No operational release or deployment
+  claim is made. See the refreshed `REALTIME_FINAL_ACCEPTANCE.md` and
+  `REALTIME_TEST_REPORT.md`.
+- `git diff --check` passed without whitespace errors (Git emitted configured
+  LF-to-CRLF notices). Final working-tree review confirms no commit, push,
+  merge, tag, or deployment was performed; user changes and preserved backup
+  files remain present.
+
+## Final verification and closure (2026-12-24)
+
+- Confirmed branch `dahin-realtime-ops`; `main` and peeled `v1.0.0` both
+  remain `ea5b214a5a13061984bfd5533c48f0207ffc6b6c`. No changes were staged
+  or released.
+- Closed live peer-process, running loopback decoy, and isolated manager
+  startup/shutdown checks; details are in `REALTIME_FINAL_ACCEPTANCE.md`.
+- Added `psutil>=6.1,<8.0` to backend requirements and installed 7.2.2 in
+  `.venv` for the benchmark. Five-minute Cowrie and 12-sample browser results
+  are in `REALTIME_BENCHMARK_REPORT.md`.
+- Final fresh isolated backend regression: 444 passed, 0 failed, 0 skipped,
+  1 deprecation warning in 260.44s. Frontend: 32 passed. Vite 6.4.5
+  production build passed with the public-demo configuration.
+- Dashboard evidence: four Playwright runs passed on desktop/mobile, five
+  panels present, zero browser errors, loopback-only request origins.
+- All implementation and documentation changes remain uncommitted for owner
+  review. Historical check outputs in earlier sections are not the latest
+  status; use the final closure sections and `REALTIME_HANDOVER.md`.

@@ -493,6 +493,14 @@ class NodeStorage:
         with self._lock, sqlite3.connect(self.path) as db:
             db.execute("INSERT INTO network_sync_attempts(peer_id,record_id,succeeded,error_code,attempted_at) VALUES(?,?,?,?,?)", (peer_id,record_id,int(succeeded),error_code,datetime.now(timezone.utc).isoformat()))
 
+    def has_successful_sync(self, peer_id: str, record_id: str) -> bool:
+        with self._lock, sqlite3.connect(self.path) as db:
+            row = db.execute(
+                "SELECT succeeded FROM network_sync_attempts WHERE peer_id=? AND record_id=? ORDER BY id DESC LIMIT 1",
+                (peer_id, record_id),
+            ).fetchone()
+        return row is not None and bool(row[0])
+
     def sync_failure_count(self) -> int:
         with self._lock, sqlite3.connect(self.path) as db:
             return int(db.execute("SELECT COUNT(*) FROM network_sync_attempts WHERE succeeded=0").fetchone()[0])

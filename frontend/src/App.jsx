@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { API_BASE_URL, getAdminSession, loginAdmin, logoutAdmin, getNetworkNodeDashboard, getEvaluation, getScenarios, getTelemetryAlerts, getCowrieEvents, getIncidents, getIncidentStats, updateIncident, openTelemetryStream, runEvaluation, getBehaviorProfiles, getProfileStats, recomputeProfiles, getDeceptionRecommendations, evaluateDeceptionRecommendation, approveDeceptionRecommendation, runExperiment, getExperiments, getExperiment, downloadExperimentReport, getPublicDemo } from "./api.js";
+import { API_BASE_URL, getAdminSession, loginAdmin, logoutAdmin, getNetworkNodeDashboard, getEvaluation, getScenarios, getTelemetryAlerts, getCowrieEvents, getTelemetrySensors, getIncidents, getIncidentStats, updateIncident, openTelemetryStream, runEvaluation, getBehaviorProfiles, getProfileStats, recomputeProfiles, getDeceptionRecommendations, evaluateDeceptionRecommendation, approveDeceptionRecommendation, activateSyntheticRecommendation, getSyntheticDeployments, getActualServiceState, rollbackSyntheticDeployment, runExperiment, getExperiments, getExperiment, downloadExperimentReport, getPublicDemo } from "./api.js";
 import { publicDemoMetrics } from "./public-demo.js";
 import InteractiveSandbox from "./InteractiveSandbox.jsx";
 import "./sandbox.css";
@@ -312,10 +312,27 @@ function CowrieActivityPanel({ events, loading, error }) {
   );
 }
 
+function SensorHealthPanel({ sensors, loading, error }) {
+  return (
+    <section className="panel sensor-health-panel" aria-label="Telemetry sensor heartbeat status">
+      <div className="section-heading"><div><span className="eyebrow">INGESTION SOURCES</span><h2>Sensor heartbeat</h2><p>Authenticated adapters report while their forwarding process is running. Stale means no heartbeat for 30 seconds.</p></div><span className="incident-total">{sensors.length} known</span></div>
+      {error && <p className="incident-error" role="alert">Could not load sensor status: {error}</p>}
+      {loading ? <p className="live-empty">Loading sensor status…</p> : sensors.length === 0 ? <p className="live-empty">No sensor has reported a heartbeat yet. This does not prove that no sensor is configured.</p> : <ul className="sensor-health-list">{sensors.map((sensor) => (
+        <li className="sensor-health-item" key={`${sensor.source_system}:${sensor.sensor_id}`}>
+          <div><strong>{sensor.source_system} · {sensor.sensor_id}</strong><small>Last heartbeat {new Date(sensor.last_seen_at).toLocaleTimeString()} · {sensor.heartbeat_count} reports</small></div>
+          <span className={`live-status ${sensor.status === "recent" ? "live-connected" : "live-reconnecting"}`}><span className="status-dot" />{sensor.status === "recent" ? "Recent" : "Stale"}</span>
+        </li>
+      ))}</ul>}
+      <p className="sensor-health-note">The shared ingestion token authenticates the report; sensor IDs are self-reported, not hardware identity.</p>
+    </section>
+  );
+}
+
 function AttackerProfilesPanel() {
   const [profiles, setProfiles] = useState([]);
   const [stats, setStats] = useState(null);
   const [recommendations, setRecommendations] = useState([]);
+  const [deployments, setDeployments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -326,12 +343,13 @@ function AttackerProfilesPanel() {
     setLoading(true);
     setError("");
     try {
-      const [profilePage, profileStats, recommendationPage] = await Promise.all([
-        getBehaviorProfiles({ limit: 50 }), getProfileStats(), getDeceptionRecommendations({ limit: 50 }),
+      const [profilePage, profileStats, recommendationPage, deploymentPage] = await Promise.all([
+        getBehaviorProfiles({ limit: 50 }), getProfileStats(), getDeceptionRecommendations({ limit: 50 }), getSyntheticDeployments(),
       ]);
       setProfiles(profilePage.items || []);
       setStats(profileStats);
       setRecommendations(recommendationPage.items || []);
+      setDeployments(deploymentPage.items || []);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -340,6 +358,12 @@ function AttackerProfilesPanel() {
   }
 
   useEffect(() => { refresh(); }, []);
+
+  useEffect(() => {
+    const refreshProfiles = () => refresh();
+    window.addEventListener("dahin-profiles-updated", refreshProfiles);
+    return () => window.removeEventListener("dahin-profiles-updated", refreshProfiles);
+  }, []);
 
   async function recompute() {
     setBusy("recompute");
@@ -373,6 +397,26 @@ function AttackerProfilesPanel() {
     }
   }
 
+  async function activationAction(recommendation, action) {
+    setBusy(`${action}:${recommendation.id}`);
+    setError("");
+    setNotice("");
+    try {
+      if (action === "activate") {
+        const deployment = await activateSyntheticRecommendation(recommendation.id);
+        setNotice(`Validated synthetic bundle activated in the local decoy catalog (${deployment.decoy_ids.length} assets). No listener or network service was started.`);
+      } else {
+        await rollbackSyntheticDeployment(recommendation.deploymentId);
+        setNotice("Synthetic assets removed from the active local catalog; the deployment and rollback audit remain stored.");
+      }
+      await refresh();
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
   const categoryMax = Math.max(1, ...Object.values(data.categoryCounts).map((value) => Number(value) || 0));
   const clusterMax = Math.max(1, ...Object.values(data.clusterCounts).map((value) => Number(value) || 0));
   return (
@@ -394,7 +438,7 @@ function AttackerProfilesPanel() {
       <div className="profile-section-heading"><h3>Profile details</h3><span>{loading ? "Loading…" : `${data.profiles.length} shown`}</span></div>
       {loading ? <p className="live-empty">Loading profiles…</p> : data.profiles.length === 0 ? <p className="live-empty">No external sensor profiles yet. Ingest Zeek, Suricata, or Cowrie telemetry, train the synthetic model, then recompute.</p> : <div className="profile-list">{data.profiles.map((profile) => <details className="profile-card" key={profile.id}><summary><span><strong>{profile.category.replaceAll("_", " ")}</strong><small>{profile.sourceRef.slice(0, 16)}… · {profile.observations} observations · cluster {profile.cluster ?? "Unavailable"}</small></span><span className="anomaly-meter"><b>{profile.anomalyIndex === null ? "Unavailable" : profile.anomalyIndex.toFixed(2)}</b><i style={{ width: profile.anomalyIndex === null ? "0%" : `${profile.anomalyIndex * 100}%` }} /></span></summary><div className="profile-card-body"><p>Observed {new Date(profile.firstObserved).toLocaleString()} to {new Date(profile.lastObserved).toLocaleString()} · model {profile.modelVersion}</p><div className="feature-chip-list">{Object.entries(profile.features).filter(([, value]) => value !== 0).slice(0, 12).map(([name, value]) => <span key={name}>{name.replaceAll("_", " ")}: <b>{typeof value === "number" ? Number(value.toFixed?.(3) ?? value) : value}</b></span>)}</div><small>Feature importance is global to the synthetic classifier; it is explanatory context, not a per-event causal attribution.</small><ol>{profile.history.map((item, index) => <li key={`${profile.id}-${index}`}>{item.category.replaceAll("_", " ")} · {new Date(item.recorded_at).toLocaleString()}{item.changes?.length ? ` · ${item.changes.join(", ")}` : ""}</li>)}</ol></div></details>)}</div>}
       <div className="profile-section-heading"><h3>Adaptive deception recommendations</h3><span>Explicit review required</span></div>
-      {loading ? <p className="live-empty">Loading recommendations…</p> : data.recommendations.length === 0 ? <p className="live-empty">Recommendations will appear after profile recomputation.</p> : <div className="recommendation-list">{data.recommendations.map((item) => <article className="recommendation-card" key={item.id}><div className="recommendation-head"><div><span className="eyebrow">{item.category.replaceAll("_", " ")}</span><h4>{item.title}</h4></div><span className={`recommendation-state state-${item.status}`}>{item.status.replaceAll("_", " ")}</span></div><p>{item.rationale}</p><div className="recommendation-meta"><span>Strategy: <code>{item.strategy}</code></span><span>Scenario: {item.expectedScenario || "More evidence required"}</span></div>{item.evaluation && <div className="evaluation-evidence"><strong>Local evaluation: {item.evaluation.outcome}</strong><span>Scenarios: {item.evaluation.measured_scenarios.join(", ") || "Unavailable"}</span><span>Interactions: {item.evaluation.interactions_recorded ?? "Unavailable"} / {item.evaluation.interactions_attempted ?? "Unavailable"}</span><span>Decoys generated: {item.evaluation.generated_decoys ?? "Unavailable"} · duration: {item.evaluation.elapsed_seconds === null ? "Unavailable" : `${(item.evaluation.elapsed_seconds * 1000).toFixed(1)} ms`}</span><small>{item.evaluation.telemetry_coverage} {item.evaluation.false_positive_risk}</small></div>}<div className="recommendation-actions">{item.status !== "approved" && <button className="secondary-button" onClick={() => reviewAction(item, "evaluate")} disabled={busy !== ""}>{busy === `evaluate:${item.id}` ? "Evaluating…" : item.status === "evaluation_failed" ? "Retry evaluation" : "Evaluate locally"}</button>}{item.status === "evaluated" && item.evaluation?.outcome === "passed" && <button className="primary-button" onClick={() => reviewAction(item, "approve")} disabled={busy !== ""}>{busy === `approve:${item.id}` ? "Approving…" : "Approve recommendation"}</button>}</div><small className="recommendation-warning">Approval records workflow state only. It does not deploy a decoy, expose a service, execute commands, or block traffic.</small></article>)}</div>}
+      {loading ? <p className="live-empty">Loading recommendations…</p> : data.recommendations.length === 0 ? <p className="live-empty">Recommendations will appear after profile recomputation.</p> : <div className="recommendation-list">{data.recommendations.map((item) => { const deployment = deployments.find((row) => row.recommendation_id === item.id); return <article className="recommendation-card" key={item.id}><div className="recommendation-head"><div><span className="eyebrow">{item.category.replaceAll("_", " ")}</span><h4>{item.title}</h4></div><span className={`recommendation-state state-${item.status}`}>{item.status.replaceAll("_", " ")}</span></div><p>{item.rationale}</p><div className="recommendation-meta"><span>Strategy: <code>{item.strategy}</code></span><span>Scenario: {item.expectedScenario || "More evidence required"}</span></div>{item.evaluation && <div className="evaluation-evidence"><strong>Local evaluation: {item.evaluation.outcome}</strong><span>Scenarios: {item.evaluation.measured_scenarios.join(", ") || "Unavailable"}</span><span>Interactions: {item.evaluation.interactions_recorded ?? "Unavailable"} / {item.evaluation.interactions_attempted ?? "Unavailable"}</span><span>Decoys generated: {item.evaluation.generated_decoys ?? "Unavailable"} · duration: {item.evaluation.elapsed_seconds === null ? "Unavailable" : `${(item.evaluation.elapsed_seconds * 1000).toFixed(1)} ms`}</span><small>{item.evaluation.telemetry_coverage} {item.evaluation.false_positive_risk}</small></div>}<div className="recommendation-actions">{item.status !== "approved" && <button className="secondary-button" onClick={() => reviewAction(item, "evaluate")} disabled={busy !== ""}>{busy === `evaluate:${item.id}` ? "Evaluating…" : item.status === "evaluation_failed" ? "Retry evaluation" : "Evaluate locally"}</button>}{item.status === "evaluated" && item.evaluation?.outcome === "passed" && <button className="primary-button" onClick={() => reviewAction(item, "approve")} disabled={busy !== ""}>{busy === `approve:${item.id}` ? "Approving…" : "Approve recommendation"}</button>}{item.status === "approved" && item.evaluation?.outcome === "passed" && !deployment && <button className="primary-button" onClick={() => activationAction(item, "activate")} disabled={busy !== ""}>{busy === `activate:${item.id}` ? "Activating…" : "Activate synthetic bundle"}</button>}{deployment?.state === "active" && <button className="secondary-button" onClick={() => activationAction({ ...item, deploymentId: deployment.deployment_id }, "rollback")} disabled={busy !== ""}>{busy === `rollback:${item.id}` ? "Rolling back…" : "Rollback local catalog"}</button>}</div>{deployment && <div className="evaluation-evidence"><strong>Synthetic catalog state: {deployment.state.replaceAll("_", " ")}</strong><span>{deployment.decoy_ids.length} validated assets · bundle {deployment.bundle_id}</span><span>Actual loopback service: {getActualServiceState(deployment)}</span><small>{deployment.activation_scope}</small></div>}<small className="recommendation-warning">Approval alone does not activate assets. Separate activation adds inert synthetic records to this local API catalog only; no network listener, command execution, or traffic blocking occurs.</small></article>; })}</div>}
     </section>
   );
 }
@@ -518,6 +562,9 @@ function AuthenticatedApp({ onLogout, role }) {
   const [cowrieEvents, setCowrieEvents] = useState([]);
   const [cowrieLoading, setCowrieLoading] = useState(true);
   const [cowrieError, setCowrieError] = useState("");
+  const [sensorStatuses, setSensorStatuses] = useState([]);
+  const [sensorLoading, setSensorLoading] = useState(true);
+  const [sensorError, setSensorError] = useState("");
   const scenarioRows = useMemo(() => getScenarioMetricRows(evaluation), [evaluation]);
   const timelineRows = useMemo(() => getStrategyTimeline(evaluation), [evaluation]);
   const overall = evaluation?.overall;
@@ -558,6 +605,18 @@ function AuthenticatedApp({ onLogout, role }) {
     }
   }
 
+  async function refreshSensors() {
+    setSensorError("");
+    try {
+      const result = await getTelemetrySensors();
+      setSensorStatuses(result.items || []);
+    } catch (requestError) {
+      setSensorError(requestError.message);
+    } finally {
+      setSensorLoading(false);
+    }
+  }
+
   async function checkConnection() {
     setConnection("checking");
     try {
@@ -575,6 +634,7 @@ function AuthenticatedApp({ onLogout, role }) {
 
   useEffect(() => { refreshIncidents(); }, []);
   useEffect(() => { refreshCowrie(); }, []);
+  useEffect(() => { refreshSensors(); }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -588,6 +648,8 @@ function AuthenticatedApp({ onLogout, role }) {
       },
       onAlert: (alert) => mounted && setLiveAlerts((current) => prependUnique(current, alert, "alert_id")),
       onIncident: () => mounted && refreshIncidents(),
+      onProfiles: () => mounted && window.dispatchEvent(new Event("dahin-profiles-updated")),
+      onSensor: () => mounted && refreshSensors(),
       onCowrie: (event) => mounted && setCowrieEvents((current) => prependUnique(current, event, "event_id", 30)),
       onStatus: (status) => mounted && setLiveStatus(status),
     });
@@ -715,6 +777,7 @@ function AuthenticatedApp({ onLogout, role }) {
 
           <LiveTelemetryPanel events={liveEvents} alerts={liveAlerts} status={liveStatus} />
           <NetworkOperationsPanel />
+          <SensorHealthPanel sensors={sensorStatuses} loading={sensorLoading} error={sensorError} />
           <CowrieActivityPanel events={cowrieEvents} loading={cowrieLoading} error={cowrieError} />
           <IncidentPanel data={getIncidentDashboardData(incidentPage, incidentStats)} loading={incidentLoading} error={incidentError} onAction={actOnIncident} />
           <AttackerProfilesPanel />

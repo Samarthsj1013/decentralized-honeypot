@@ -138,6 +138,45 @@ aggregate observation count only. Duplicate and classification-conflicting
 indicators are retained and linked for review. No intelligence action blocks
 traffic or automatically changes deception policy.
 
+`HONEYPOT_AUTO_PROFILE_ENABLED` defaults to false. When enabled, the API
+schedules aggregate profile recomputation only after a new external event is
+durably ledgered and the minimum source-IP observation threshold is met.
+Recomputation is limited to one run per source every 10 seconds by default;
+operators can configure a bounded 0–300 second interval.
+Recompute failures are recorded with bounded status codes and do not undo the
+accepted event. The analysis table stores a one-way event reference and counts;
+it does not store source IPs, raw payloads, or external event IDs. A configured
+synthetic-trained model is required. The feature does not auto-evaluate,
+approve, or activate recommendations.
+
+The dashboard's SSE `Live` status is an API-stream connection indicator, not
+a sensor-health signal. The separate authenticated sensor heartbeat API
+records last-seen status for adapters that report; after 30 seconds they are
+shown as stale. This is a self-reported ID under a shared ingestion token, not
+hardware identity or an expected-sensor allowlist. Silence for a never-seen
+sensor cannot be detected.
+
+Synthetic catalog activation requires a passed local simulation and separate
+administrator approval. It inserts only validated synthetic assets into the
+local decoy catalog; it starts no listener and changes no firewall or network
+rule. Rollback marks the deployment inactive and hides its assets from the
+active catalog while retaining records and audit entries. This is not a real
+service deployment. The new SQLite tables are additive and created with
+`CREATE TABLE IF NOT EXISTS`; tests use isolated database copies.
+
+The Cowrie polling script requires an explicit loopback API URL, bearer-token
+environment variable, and fixed Cowrie container log path. It copies raw source
+logs to a local path outside the repository, which may contain attacker
+submitted secrets; operators must restrict that directory. Cursor advancement
+occurs only after acceptance or a confirmed duplicate. Log rotation/truncation
+stops processing pending operator review.
+
+The node sync worker reads one node's configured private key locally but never
+serializes it. It sends locally published signed records only to enabled,
+configured peers; successful deliveries are skipped on later polls, while
+failed transfers are retried. Imported records are not forwarded. This worker
+does not authenticate human organization identity or provide consensus.
+
 ## Final public-demo route check (2026-11-28)
 
 The current-source `app.public_demo:app` was exercised on loopback with an

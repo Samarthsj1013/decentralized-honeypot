@@ -33,3 +33,16 @@ effectiveness.
   remain gated on explicit owner approval.
 - The alternate-generator challenge is synthetic, and missing aggregates are
   represented as zero; it cannot establish real-world classifier value.
+
+## Real-time operational increment (2026-12-03)
+
+This work is tracked separately on `dahin-realtime-ops`; it does not change
+the historical experimental results above.
+
+| Objective | Result | Evidence / remaining limitation |
+|---|---|---|
+| Cowrie continuous forwarding | Local polling wrapper and follow CLI added; second controlled run passed | 15 genuine Cowrie records forwarded per controlled probe; 15 duplicate replay confirmed. First cursor detected a log prefix change and correctly stopped without advancing. |
+| Automatic profile analysis | Opt-in event-triggered flow added, with 3-event threshold and 10-second default cooldown | Isolated run persisted one profile from 15 events; synthetic model required; successful-only evidence classified `unknown`. |
+| Synthetic deployment | Explicit evaluate/approve/activate/rollback workflow added | Only validated synthetic assets enter the local API catalog. No listener or network deployment. |
+| Node sync | Polling worker added and tested; three-node signed demo passed | Local direct transfer, pending imports, duplicate/tamper handling, offline recovery, and separate keys/stores; no consensus or multi-machine guarantee. |
+| Regression | Before the last cooldown adjustment, 414 backend tests passed; focused post-adjustment telemetry tests passed 16/16; frontend 30/30 and Vite build passed | Final complete backend run and final diff check remain required; see `REALTIME_CHECKPOINT.md`. |

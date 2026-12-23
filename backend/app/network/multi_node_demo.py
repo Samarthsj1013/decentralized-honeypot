@@ -138,6 +138,7 @@ def run_demo(node_count: int = 4, data_parent: Path | None = None) -> dict:
     configs, private_paths, _public_paths = _make_node_files(directory, node_count, ports, env)
     urls = [f"http://127.0.0.1:{port}" for port in ports]
     processes: dict[int, subprocess.Popen] = {}
+    sync_worker: subprocess.Popen | None = None
     logs = {index: directory / f"{node_ids[index]}.log" for index in range(node_count)}
     summary: dict = {
         "result": "failed",
@@ -202,6 +203,68 @@ def run_demo(node_count: int = 4, data_parent: Path | None = None) -> dict:
                 )
                 duplicate.raise_for_status()
                 duplicate_results[node_ids[receiver_index]] = duplicate.json()["status"]
+
+            # Exercise the configured polling worker independently of the
+            # direct-transfer checks above. A newly published local record is
+            # left for the worker to discover and deliver to trusted peers.
+            worker_record = client.post(
+                urls[0] + "/v1/intelligence/publish",
+                headers=headers[0],
+                json=live_demo._record(
+                    "dahin-worker-record-001",
+                    node_ids[0],
+                    f"{node_ids[0]}-key-v1",
+                    "192.0.2.164",
+                ),
+            )
+            worker_record.raise_for_status()
+            worker_envelope = worker_record.json()
+            worker_record_id = worker_envelope["record"]["record_id"]
+            worker_log_path = directory / "sync-worker.log"
+            with worker_log_path.open("w", encoding="utf-8") as worker_log:
+                sync_worker = subprocess.Popen(
+                    [sys.executable, "-m", "app.network.sync_worker", "--interval-seconds", "1"],
+                    cwd=Path.cwd(),
+                    env=node_a_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=worker_log,
+                    stderr=subprocess.STDOUT,
+                )
+            worker_started = time.perf_counter()
+            worker_imports: dict[str, dict] = {}
+            worker_deadline = time.monotonic() + 20
+            while time.monotonic() < worker_deadline:
+                for receiver_index in range(1, min(node_count, 3)):
+                    receiver_id = node_ids[receiver_index]
+                    if receiver_id in worker_imports:
+                        continue
+                    response = client.get(
+                        urls[receiver_index] + f"/v1/intelligence/{worker_record_id}",
+                        headers=headers[receiver_index],
+                    )
+                    if response.status_code == 200:
+                        worker_imports[receiver_id] = response.json()
+                if len(worker_imports) == min(node_count, 3) - 1:
+                    break
+                if sync_worker.poll() is not None:
+                    break
+                time.sleep(0.1)
+            worker_sync_latency_ms = round((time.perf_counter() - worker_started) * 1000, 3)
+            worker_statuses = {
+                receiver_id: {
+                    "signature_valid": detail["signature_valid"],
+                    "state": detail["state"],
+                }
+                for receiver_id, detail in worker_imports.items()
+            }
+            if sync_worker.poll() is None:
+                sync_worker.terminate()
+                try:
+                    sync_worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    sync_worker.kill()
+                    sync_worker.wait(timeout=5)
+            sync_worker = None
 
             tampered = dict(envelope)
             tampered["record"] = dict(envelope["record"], indicator="203.0.113.77")
@@ -277,10 +340,13 @@ def run_demo(node_count: int = 4, data_parent: Path | None = None) -> dict:
             "imports_signature_valid": {node_id: detail["signature_valid"] for node_id, detail in imports.items()},
             "imports_pending": {node_id: detail["state"] == "pending" for node_id, detail in imports.items()},
             "duplicate_delivery": duplicate_results,
+            "polling_worker_imports": worker_statuses,
+            "polling_worker_sync_latency_ms": worker_sync_latency_ms,
             "tampered_delivery_http_status": tamper.status_code,
             "untrusted_publisher_http_status": untrusted_status,
             "offline_peer_status": offline_state,
             "publisher_local_record_count_while_peer_offline": local_records_while_offline,
+            "publisher_expected_local_record_count_while_peer_offline": 2,
             "post_restart_delivery": recovered.json()["status"],
             "post_restart_import_state": recovered_detail.json()["state"],
             "publisher_key_materials_unique": len(key_digests) == node_count,
@@ -291,11 +357,16 @@ def run_demo(node_count: int = 4, data_parent: Path | None = None) -> dict:
         required_success = (
             all(value == "stored" for value in first_results.values())
             and all(value == "duplicate" for value in duplicate_results.values())
+            and all(
+                value["signature_valid"] and value["state"] == "pending"
+                for value in worker_statuses.values()
+            )
+            and len(worker_statuses) == min(node_count, 3) - 1
             and all(detail["signature_valid"] and detail["state"] == "pending" for detail in imports.values())
             and tamper.status_code == 400
             and (untrusted_status is None or untrusted_status == 403)
             and offline_state == "unavailable"
-            and local_records_while_offline == 1
+            and local_records_while_offline == 2
             and recovered.json()["status"] == "stored"
             and recovered_detail.json()["state"] == "pending"
             and len(key_digests) == node_count
@@ -305,6 +376,13 @@ def run_demo(node_count: int = 4, data_parent: Path | None = None) -> dict:
         summary["transport"] = "direct localhost HTTP; no relay or consensus"
         return summary
     finally:
+        if sync_worker is not None:
+            sync_worker.terminate()
+            try:
+                sync_worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                sync_worker.kill()
+                sync_worker.wait(timeout=5)
         for process in processes.values():
             live_demo._stop(process)
         if context is not None:

@@ -8,8 +8,10 @@ caches, runtime logs, and build output. Copy the repository's deliberate test
 fixtures intact: `cowrie_events.jsonl`, `suricata_eve.jsonl`, and
 `zeek_conn.log`. Do not apply a blanket `*.log` exclusion: the Zeek TSV file
 is a required parser fixture. The older ML endpoint test also needs the trusted local
-`experiments/results/behavior_model.joblib` artifact; copy that artifact only
-if it exists. It is not a database or private key.
+`experiments/results/behavior_model.joblib` artifact. Profile recomputation
+may use `experiments/results/attacker_profile_models.joblib`. Copy either
+artifact only if it exists. Neither is a database or private key; never
+generate a replacement just to make a test pass.
 
 ## Full backend suite (PowerShell)
 
@@ -45,6 +47,10 @@ Copy-Item (Join-Path $repoRoot "backend/requirements.txt") (Join-Path $tempRoot 
 if (Test-Path (Join-Path $repoRoot "experiments/results/behavior_model.joblib")) {
   New-Item -ItemType Directory -Path (Join-Path $tempRoot "experiments/results") -Force | Out-Null
   Copy-Item (Join-Path $repoRoot "experiments/results/behavior_model.joblib") (Join-Path $tempRoot "experiments/results/behavior_model.joblib")
+}
+if (Test-Path (Join-Path $repoRoot "experiments/results/attacker_profile_models.joblib")) {
+  New-Item -ItemType Directory -Path (Join-Path $tempRoot "experiments/results") -Force | Out-Null
+  Copy-Item (Join-Path $repoRoot "experiments/results/attacker_profile_models.joblib") (Join-Path $tempRoot "experiments/results/attacker_profile_models.joblib")
 }
 $requiredFixtures = @("cowrie_events.jsonl", "suricata_eve.jsonl", "zeek_conn.log")
 foreach ($fixture in $requiredFixtures) {

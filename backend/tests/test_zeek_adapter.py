@@ -136,6 +136,27 @@ def test_cursor_cannot_be_reused_for_another_sensor(tmp_path, monkeypatch):
         )
 
 
+def test_cursor_detects_same_path_same_size_log_replacement(tmp_path, monkeypatch):
+    source = tmp_path / "conn.log"
+    original = FIXTURE.read_bytes()
+    source.write_bytes(original)
+    cursor = tmp_path / "cursor.json"
+    monkeypatch.setattr(zeek_cli, "_post_event", lambda *_args: True)
+    zeek_cli.process_file(
+        source, api_url="http://127.0.0.1:8000", token="test-token",
+        sensor_id="zeek-lab-01", cursor_path=cursor,
+    )
+
+    replaced = original.replace(b"Cxyz123abc", b"Cxyz123abd", 1)
+    assert len(replaced) == len(original)
+    source.write_bytes(replaced)
+    with pytest.raises(ValueError, match="log identity changed"):
+        zeek_cli.process_file(
+            source, api_url="http://127.0.0.1:8000", token="test-token",
+            sensor_id="zeek-lab-01", cursor_path=cursor,
+        )
+
+
 def test_http_sender_targets_only_configured_ingestion_endpoint(monkeypatch):
     captured = {}
 

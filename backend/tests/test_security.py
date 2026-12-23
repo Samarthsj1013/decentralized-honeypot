@@ -209,6 +209,19 @@ def test_admin_session_expires_and_login_checks_origin(monkeypatch):
         assert session_client.get("/api/v1/simulation/scenarios").status_code == 401
 
 
+def test_unauthenticated_browser_session_response_keeps_cors_header(monkeypatch):
+    monkeypatch.setenv("HONEYPOT_ENV", "development")
+    monkeypatch.setenv("HONEYPOT_API_READ_TOKEN", READ_TOKEN)
+    monkeypatch.setenv("HONEYPOT_API_ADMIN_TOKEN", ADMIN_TOKEN)
+    response = client.get(
+        "/api/v1/auth/session",
+        headers={"Origin": "http://127.0.0.1:5173"},
+    )
+    assert response.status_code == 401
+    assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:5173"
+    assert response.headers["access-control-allow-credentials"] == "true"
+
+
 def test_development_open_mode_is_explicit_and_does_not_fake_admin_session(monkeypatch):
     monkeypatch.setenv("HONEYPOT_ENV", "development")
     monkeypatch.delenv("HONEYPOT_API_ADMIN_TOKEN", raising=False)

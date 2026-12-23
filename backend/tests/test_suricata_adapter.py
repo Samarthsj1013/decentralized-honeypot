@@ -181,6 +181,27 @@ def test_incremental_cli_resumes_counts_duplicate_and_does_not_repost(tmp_path, 
     assert len(sent) == 7
 
 
+def test_cursor_detects_same_path_same_size_eve_log_replacement(tmp_path, monkeypatch):
+    log = tmp_path / "eve.json"
+    original = FIXTURE.read_bytes()
+    log.write_bytes(original)
+    cursor = tmp_path / "eve.cursor.json"
+    monkeypatch.setattr(suricata_cli, "_post_event", lambda *_args: True)
+    suricata_cli.process_file(
+        log, api_url="http://127.0.0.1:8000", token="test-token",
+        sensor_id="suricata-lab-01", cursor_path=cursor,
+    )
+
+    replaced = original.replace(b"51514", b"51515", 1)
+    assert len(replaced) == len(original)
+    log.write_bytes(replaced)
+    with pytest.raises(ValueError, match="log identity changed"):
+        suricata_cli.process_file(
+            log, api_url="http://127.0.0.1:8000", token="test-token",
+            sensor_id="suricata-lab-01", cursor_path=cursor,
+        )
+
+
 def test_api_failure_leaves_cursor_before_failed_record_for_retry(tmp_path, monkeypatch):
     log = tmp_path / "eve.json"
     log.write_bytes(FIXTURE.read_bytes())

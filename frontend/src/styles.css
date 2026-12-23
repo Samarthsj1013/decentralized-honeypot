@@ -100,3 +100,10 @@
 .research-source-grid{grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch}.research-source-grid>article{min-width:0}.replication-evidence{margin-top:20px;padding-top:18px;border-top:1px solid #263b48}.replication-evidence .section-heading{align-items:flex-start}.replication-evidence h3{margin:5px 0 0;color:#d9e9ec;font:600 15px var(--heading)}.classification-caveat{margin:0 0 12px;padding:11px 13px;border:1px solid #625338;border-radius:8px;background:#302a1d;color:#e8d5a7;font-size:10px;line-height:1.55}.classification-caveat strong{color:#f3e1b2}.classification-caveat code{color:#d3c2ff;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 @media(max-width:1150px){.research-source-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:760px){.research-source-grid{grid-template-columns:1fr}.replication-evidence .section-heading{align-items:flex-start}}
+
+.sensor-health-list{display:grid;gap:8px;margin:0;padding:0;list-style:none}
+.sensor-health-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 12px;border:1px solid rgba(144,171,184,.14);border-radius:9px;background:rgba(255,255,255,.018)}
+.sensor-health-item>div{display:grid;gap:4px;min-width:0}
+.sensor-health-item strong{overflow-wrap:anywhere;color:#d9e5e9;font-size:11px}
+.sensor-health-item small,.sensor-health-note{color:#8198a5;font-size:10px;line-height:1.5}
+.sensor-health-note{margin:11px 0 0}

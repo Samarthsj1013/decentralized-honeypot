@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -40,6 +41,11 @@ def _save_cursor(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
     temporary.replace(path)
+
+
+def _prefix_sha256(path: Path, length: int) -> str:
+    with path.open("rb") as handle:
+        return hashlib.sha256(handle.read(length)).hexdigest()
 
 
 def _post_event(api_url: str, token: str, event: TelemetryIngestRequest) -> bool:
@@ -80,6 +86,7 @@ def process_file(
     sensor_id: str,
     cursor_path: Path,
     dry_run: bool = False,
+    post_event=None,
 ) -> SuricataRunSummary:
     """Process complete EVE lines, checkpointing only accepted/duplicate events.
 
@@ -88,7 +95,11 @@ def process_file(
     so the operator can inspect/fix the original log and safely retry.
     """
     resolved = log_path.resolve()
+    file_size = resolved.stat().st_size
+    prefix_length = min(file_size, 4096)
     cursor = _initial_cursor(resolved, api_url, sensor_id)
+    cursor["prefix_length"] = prefix_length
+    cursor["prefix_sha256"] = _prefix_sha256(resolved, prefix_length)
     if cursor_path.exists():
         try:
             stored = json.loads(cursor_path.read_text(encoding="utf-8"))
@@ -107,10 +118,16 @@ def process_file(
         offset = int(cursor["offset"])
     except (KeyError, TypeError, ValueError):
         raise ValueError("cursor offset is invalid") from None
-    if offset < 0 or offset > resolved.stat().st_size:
+    if offset < 0 or offset > file_size:
         raise ValueError("log is shorter than the saved cursor; use a new cursor for a rotated or truncated file")
+    stored_prefix_length = cursor.get("prefix_length")
+    if type(stored_prefix_length) is not int or not 0 <= stored_prefix_length <= 4096:
+        raise ValueError("cursor log identity is invalid; inspect the cursor before continuing")
+    if cursor.get("prefix_sha256") != _prefix_sha256(resolved, stored_prefix_length):
+        raise ValueError("log identity changed; inspect rotation and use a new cursor")
 
     summary = SuricataRunSummary(dry_run=dry_run)
+    post = post_event or _post_event
     with resolved.open("rb") as handle:
         handle.seek(offset)
         while True:
@@ -145,7 +162,7 @@ def process_file(
                 summary.failed_offset = line_offset
                 break
             try:
-                created = _post_event(api_url, token, event)
+                created = post(api_url, token, event)
             except (RuntimeError, urllib.error.URLError) as exc:
                 summary.error = f"transmission failed at byte {line_offset}: {exc}"
                 summary.failed_offset = line_offset
