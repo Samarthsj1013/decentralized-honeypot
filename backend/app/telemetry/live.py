@@ -54,15 +54,18 @@ class LiveUpdateHub:
         })
 
     def publish_sensor_update(self, status: dict[str, Any]) -> None:
-        """Publish a heartbeat status without credentials or event content."""
+        """Publish bounded heartbeat/ingestion state without event content."""
         self._publish({
             "kind": "sensor",
             "id": f"sensor-{status['source_system']}-{status['sensor_id']}",
             "data": {
                 "source_system": status["source_system"],
                 "sensor_id": status["sensor_id"],
-                "last_seen_at": status["last_seen_at"],
-                "status": status["status"],
+                "last_seen_at": status.get("last_seen_at"),
+                "status": status.get("status", "unknown"),
+                "last_ingestion_status": status.get("last_ingestion_status", "unknown"),
+                "last_failure_code": status.get("last_failure_code"),
+                "failure_count": status.get("failure_count", 0),
             },
         })
 

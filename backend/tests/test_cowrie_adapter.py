@@ -242,16 +242,124 @@ def test_malformed_record_stops_before_advancing_and_dry_run_does_not_write_curs
     assert not dry_cursor.exists()
 
 
-def test_cursor_rejects_truncation_rotation_and_api_configuration_changes(tmp_path):
+def test_cursor_auto_recovers_truncation_and_preserves_prior_cursor(tmp_path):
     log = tmp_path / "cowrie.json"
     log.write_bytes(records()[0] + b"\n")
     cursor = tmp_path / "cursor.json"
     cowrie_cli.process_file(log, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor, post_event=lambda *_: False)
     log.write_bytes(records()[1] + b"\n")
-    with pytest.raises(ValueError, match="log identity changed or log was truncated"):
-        cowrie_cli.process_file(log, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor, post_event=lambda *_: False)
+    received = []
+    recovered = cowrie_cli.process_file(
+        log, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor,
+        post_event=lambda _url, _token, event: received.append(event.external_event_id) or False,
+    )
+    assert recovered.accepted == 1
+    assert recovered.rotation_recovery["reason"] == "source_shorter_than_confirmed_cursor"
+    assert recovered.rotation_recovery["potential_unrecovered_gap"] is True
+    assert Path(recovered.rotation_recovery["cursor_archive"]).exists()
+    assert received == [parse_cowrie_record(records()[1], sensor_id=SENSOR).external_event_id]
+    repeated = cowrie_cli.process_file(
+        log, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor,
+        post_event=lambda *_: pytest.fail("unchanged replacement snapshot must not be replayed"),
+    )
+    assert repeated.records_read == 0
     with pytest.raises(ValueError, match="base origin"):
         cowrie_cli.process_file(log, api_url=API + "/v1", sensor_id=SENSOR, token=TOKEN, cursor_path=tmp_path / "other.json")
+
+
+def test_daily_rotation_replays_archived_log_before_new_active_snapshot_without_duplicates(tmp_path):
+    active = tmp_path / "cowrie.json"
+    rotated = tmp_path / "cowrie.json.2026-12-24"
+    cursor = tmp_path / "cowrie.cursor.json"
+    accepted_ids = set()
+    submitted = []
+
+    def deduplicating_post(_url, _token, event):
+        submitted.append(event.external_event_id)
+        duplicate = event.external_event_id in accepted_ids
+        accepted_ids.add(event.external_event_id)
+        return duplicate
+
+    active.write_bytes(records()[0] + b"\n")
+    initial = cowrie_cli.process_file(
+        active, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor,
+        post_event=deduplicating_post,
+    )
+    rotated.write_bytes(active.read_bytes())
+    active.write_bytes(records()[1] + b"\n")
+
+    archived_replay = cowrie_cli.process_file(
+        rotated, api_url=API, sensor_id=SENSOR, token=TOKEN,
+        cursor_path=tmp_path / "cowrie.cursor.json.rotated-file", post_event=deduplicating_post,
+    )
+    active_recovery = cowrie_cli.process_file(
+        active, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor,
+        post_event=deduplicating_post,
+    )
+
+    assert initial.accepted == 1
+    assert archived_replay.duplicates == 1
+    assert active_recovery.accepted == 1
+    assert active_recovery.rotation_recovery["potential_unrecovered_gap"] is True
+    assert len(accepted_ids) == 2
+    assert len(submitted) == 3
+
+
+def test_collector_restart_during_rotation_and_backend_retry_keep_cursor_safe(tmp_path):
+    active = tmp_path / "cowrie.json"
+    cursor = tmp_path / "cursor.json"
+    active.write_bytes(records()[0] + b"\n")
+    cowrie_cli.process_file(
+        active, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor,
+        post_event=lambda *_: False,
+    )
+    active.write_bytes(records()[1] + b"\n")
+
+    unavailable = cowrie_cli.process_file(
+        active, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor,
+        post_event=lambda *_: (_ for _ in ()).throw(
+            cowrie_cli.ForwardingError("temporary collector outage", retryable=True)
+        ),
+    )
+    assert unavailable.error == "temporary collector outage"
+    assert unavailable.retryable is True
+    assert json.loads(cursor.read_text())["offset"] == 0
+
+    resumed = cowrie_cli.process_file(
+        active, api_url=API, sensor_id=SENSOR, token=TOKEN, cursor_path=cursor,
+        post_event=lambda *_: True,
+    )
+    assert resumed.duplicates == 1
+    assert json.loads(cursor.read_text())["offset"] == active.stat().st_size
+
+
+def test_cli_replays_available_rotated_log_before_active_log(tmp_path, monkeypatch, capsys):
+    rotated = tmp_path / "cowrie.json.1"
+    active = tmp_path / "cowrie.json"
+    rotated.write_bytes(records()[0] + b"\n")
+    active.write_bytes(records()[1] + b"\n")
+    cursor = tmp_path / "cowrie.cursor.json"
+    submitted = []
+    monkeypatch.setenv("HONEYPOT_TELEMETRY_INGEST_TOKEN", TOKEN)
+    process = cowrie_cli.process_file
+    monkeypatch.setattr(
+        cowrie_cli, "process_file",
+        lambda *args, **kwargs: process(
+            *args, **kwargs,
+            post_event=lambda _url, _token, event: submitted.append(event.event_type) or False,
+        ),
+    )
+    monkeypatch.setattr(cowrie_cli, "_post_sensor_heartbeat", lambda **_kwargs: True)
+
+    result = cowrie_cli.main([
+        "--log-file", str(active), "--rotated-log-file", str(rotated),
+        "--api-url", API, "--sensor-id", SENSOR, "--cursor-file", str(cursor),
+    ])
+
+    assert result == 0
+    assert len(submitted) == 2
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["accepted"] == 2
+    assert list(tmp_path.glob("cowrie.cursor.json.rotated-*"))
 
 
 def test_incomplete_tail_is_left_for_next_run_and_redirect_handler_blocks_redirects(tmp_path):

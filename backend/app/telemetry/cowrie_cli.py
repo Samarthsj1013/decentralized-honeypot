@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.telemetry.cowrie import MAX_COWRIE_LINE_BYTES, CowrieRecordError, parse_cowrie_record
+from app.telemetry.log_cursor import prepare_cursor
 
 
 @dataclass
@@ -29,6 +30,7 @@ class CowrieRunSummary:
     failed_offset: int | None = None
     error: str | None = None
     retryable: bool = False
+    rotation_recovery: dict[str, Any] | None = None
 
 
 class ForwardingError(RuntimeError):
@@ -137,6 +139,7 @@ def process_file(
     cursor_path: Path,
     dry_run: bool = False,
     start_at_end: bool = False,
+    prior_snapshot_recovered: bool = False,
     post_event=_post_event,
 ) -> CowrieRunSummary:
     api_url = _validated_api_url(api_url)
@@ -153,36 +156,30 @@ def process_file(
         "version": 1, "path": str(resolved), "api_url": api_url,
         "sensor_id": sensor_id, "offset": 0,
     }
-    if cursor_path.exists():
-        if start_at_end:
-            raise ValueError("--start-at-end is only valid when creating a new cursor")
-        try:
-            stored = json.loads(cursor_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raise ValueError("cursor file is unreadable; inspect it before continuing") from None
-        if not isinstance(stored, dict) or any(stored.get(key) != cursor[key] for key in ("version", "path", "api_url", "sensor_id")):
-            raise ValueError("cursor does not match this log, API, or sensor; inspect log rotation before resetting it")
-        prefix_length = stored.get("prefix_length")
-        if type(prefix_length) is not int or not 0 <= prefix_length <= 4096 or file_size < prefix_length:
-            raise ValueError("log identity changed or log was truncated; inspect rotation and use a new cursor")
-        cursor["prefix_length"] = prefix_length
-        cursor["prefix_sha256"] = _file_prefix(resolved, prefix_length)
-        if stored.get("prefix_sha256") != cursor["prefix_sha256"]:
-            raise ValueError("log identity changed; inspect rotation and use a new cursor")
-        cursor.update(stored)
-    else:
-        cursor["prefix_length"] = min(file_size, 4096)
-        cursor["prefix_sha256"] = _file_prefix(resolved, cursor["prefix_length"])
-        if start_at_end:
-            if dry_run:
-                raise ValueError("--start-at-end cannot be combined with dry-run")
-            cursor["offset"] = file_size
-            _save_cursor(cursor_path, cursor)
+    if start_at_end and cursor_path.exists():
+        raise ValueError("--start-at-end is only valid when creating a new cursor")
+    if start_at_end and dry_run:
+        raise ValueError("--start-at-end cannot be combined with dry-run")
+    prefix_length = min(file_size, 4096)
+    cursor, recovery = prepare_cursor(
+        cursor_path,
+        cursor,
+        file_size=file_size,
+        prefix_length=prefix_length,
+        prefix_sha256=_file_prefix(resolved, prefix_length),
+        prefix_reader=lambda length: _file_prefix(resolved, length),
+        identity_fields=("version", "path", "api_url", "sensor_id"),
+        dry_run=dry_run,
+        prior_snapshot_recovered=prior_snapshot_recovered,
+    )
+    if start_at_end:
+        cursor["offset"] = file_size
+        _save_cursor(cursor_path, cursor)
     offset = cursor.get("offset")
     if type(offset) is not int or offset < 0 or offset > file_size:
         raise ValueError("log is shorter than its saved cursor or the cursor offset is invalid; use a new cursor after verifying rotation")
 
-    summary = CowrieRunSummary(dry_run=dry_run)
+    summary = CowrieRunSummary(dry_run=dry_run, rotation_recovery=recovery)
     with resolved.open("rb") as handle:
         handle.seek(offset)
         while True:
@@ -236,7 +233,16 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--sensor-id", required=True)
     parser.add_argument("--token-env", default="HONEYPOT_TELEMETRY_INGEST_TOKEN", help="Environment variable containing the bearer token")
     parser.add_argument("--cursor-file", type=Path, required=True)
+    parser.add_argument(
+        "--rotated-log-file", action="append", type=Path, default=[],
+        help="Available immutable rotated Cowrie log; can be supplied more than once and is replayed before the active log",
+    )
+    parser.add_argument(
+        "--prior-snapshot-recovered", action="store_true",
+        help="The archived previous active snapshot was successfully replayed before this replacement log",
+    )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-heartbeat", action="store_true", help="Heartbeat is managed by an enclosing sensor orchestrator")
     parser.add_argument(
         "--follow",
         action="store_true",
@@ -266,11 +272,39 @@ def main(argv: list[str] | None = None) -> int:
     try:
         while True:
             try:
-                summary = process_file(
-                    args.log_file, api_url=args.api_url, sensor_id=args.sensor_id,
-                    token=token, cursor_path=args.cursor_file, dry_run=args.dry_run,
-                    start_at_end=start_at_end,
-                )
+                cycle = CowrieRunSummary(dry_run=args.dry_run)
+                source_files = [*args.rotated_log_file, args.log_file]
+                for source_path in source_files:
+                    if source_path.resolve() == args.log_file.resolve():
+                        source_cursor = args.cursor_file
+                        source_start_at_end = start_at_end
+                        recovered_flag = args.prior_snapshot_recovered
+                    else:
+                        source_digest = hashlib.sha256(str(source_path.resolve()).encode("utf-8")).hexdigest()[:16]
+                        source_cursor = args.cursor_file.with_name(
+                            f"{args.cursor_file.name}.rotated-{source_digest}"
+                        )
+                        source_start_at_end = False
+                        recovered_flag = False
+                    current = process_file(
+                        source_path, api_url=args.api_url, sensor_id=args.sensor_id,
+                        token=token, cursor_path=source_cursor, dry_run=args.dry_run,
+                        start_at_end=source_start_at_end,
+                        prior_snapshot_recovered=recovered_flag,
+                    )
+                    cycle.records_read += current.records_read
+                    cycle.accepted += current.accepted
+                    cycle.duplicates += current.duplicates
+                    cycle.event_type_counts.update(current.event_type_counts)
+                    cycle.failed_offset = current.failed_offset
+                    cycle.error = current.error
+                    cycle.retryable = current.retryable
+                    if current.rotation_recovery:
+                        cycle.rotation_recovery = current.rotation_recovery
+                        print(json.dumps({"rotation_recovery": current.rotation_recovery}, sort_keys=True), flush=True)
+                    if current.error:
+                        break
+                summary = cycle
                 start_at_end = False
             except Exception as exc:
                 print(f"Cowrie ingestion stopped: {exc}", file=sys.stderr)
@@ -282,6 +316,8 @@ def main(argv: list[str] | None = None) -> int:
             totals.failed_offset = summary.failed_offset
             totals.error = summary.error
             totals.retryable = summary.retryable
+            if summary.rotation_recovery:
+                totals.rotation_recovery = summary.rotation_recovery
             if summary.error:
                 print(json.dumps({
                     "records_read": summary.records_read,
@@ -297,7 +333,9 @@ def main(argv: list[str] | None = None) -> int:
                 retry_delay = min(max(retry_delay * 2, args.poll_interval), 30.0)
                 continue
             heartbeat_status = "not_sent" if args.dry_run else "unavailable"
-            if not args.dry_run:
+            if args.skip_heartbeat and not args.dry_run:
+                heartbeat_status = "managed_by_orchestrator"
+            elif not args.dry_run:
                 try:
                     _post_sensor_heartbeat(api_url=args.api_url, token=token or "", sensor_id=args.sensor_id)
                     heartbeat_status = "accepted"

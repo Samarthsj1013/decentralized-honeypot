@@ -17,6 +17,7 @@ MIN_API_TOKEN_LENGTH = 32
 READ_METHODS = {"GET", "HEAD"}
 TELEMETRY_INGEST_PATH = "/api/v1/telemetry/ingest"
 TELEMETRY_HEARTBEAT_PATH = "/api/v1/telemetry/sensors/heartbeat"
+TELEMETRY_INGESTION_FAILURE_PATH = "/api/v1/telemetry/sensors/ingestion-failure"
 SESSION_COOKIE = "honeypot_admin_session"
 SESSION_TTL_SECONDS = 1800
 SESSION_PATH = "/api/v1/auth/session"
@@ -227,7 +228,7 @@ async def authorize_api_request(request: Request, call_next):
     """
     if (
         not request.url.path.startswith("/api/v1/")
-        or request.url.path in {TELEMETRY_INGEST_PATH, TELEMETRY_HEARTBEAT_PATH}
+        or request.url.path in {TELEMETRY_INGEST_PATH, TELEMETRY_HEARTBEAT_PATH, TELEMETRY_INGESTION_FAILURE_PATH}
         or (request.url.path == SESSION_PATH and request.method == "POST")
         or request.method == "OPTIONS"
     ):

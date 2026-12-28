@@ -121,6 +121,52 @@ def test_sensor_heartbeat_is_authenticated_bounded_and_reports_stale_state(tmp_p
     assert event_ledger.list_entries() == []
 
 
+def test_sensor_ingestion_failure_is_distinct_from_heartbeat_and_persisted(tmp_path, monkeypatch):
+    from app.telemetry.sensors import SQLiteSensorHealthStorage
+
+    storage = SQLiteSensorHealthStorage(tmp_path / "sensor-status.sqlite3")
+    monkeypatch.setattr(routes, "telemetry_sensor_storage", storage)
+    monkeypatch.setenv("HONEYPOT_API_READ_TOKEN", "reader-token-for-status-test-000001")
+    monkeypatch.setenv("HONEYPOT_TELEMETRY_INGEST_TOKEN", TOKEN)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    body = {
+        "source_system": "cowrie", "sensor_id": "cowrie-health-01",
+        "status": "failed", "error_code": "backend_unavailable",
+    }
+
+    assert client.post("/api/v1/telemetry/sensors/ingestion-failure", json=body).status_code == 401
+    failed = client.post(
+        "/api/v1/telemetry/sensors/ingestion-failure", json=body, headers=headers,
+    )
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["last_ingestion_status"] == "failed"
+    listed = client.get(
+        "/api/v1/telemetry/sensors",
+        headers={"Authorization": "Bearer reader-token-for-status-test-000001"},
+    ).json()["items"][0]
+    assert listed["status"] == "unknown"
+    assert listed["heartbeat_count"] == 0
+    assert listed["last_ingestion_status"] == "failed"
+    assert listed["last_failure_code"] == "backend_unavailable"
+    assert listed["failure_count"] == 1
+
+    heartbeat = client.post("/api/v1/telemetry/sensors/heartbeat", json={
+        "source_system": "cowrie", "sensor_id": "cowrie-health-01",
+    }, headers=headers)
+    assert heartbeat.status_code == 200
+    listed = client.get(
+        "/api/v1/telemetry/sensors",
+        headers={"Authorization": "Bearer reader-token-for-status-test-000001"},
+    ).json()["items"][0]
+    assert listed["status"] == "recent"
+    assert listed["heartbeat_count"] == 1
+    assert listed["last_ingestion_status"] == "healthy"
+    assert listed["last_failure_code"] == "backend_unavailable"
+    assert listed["failure_count"] == 1
+    assert event_store.count_events() == 0
+    assert event_ledger.list_entries() == []
+
+
 def test_openapi_documents_normalized_ingestion_request():
     schema = client.get("/openapi.json").json()
     request_schema = schema["paths"]["/api/v1/telemetry/ingest"]["post"]["requestBody"]["content"]["application/json"]["schema"]

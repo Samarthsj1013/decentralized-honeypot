@@ -166,3 +166,35 @@ The five-minute live Cowrie benchmark and 12-sample authenticated browser
 measurement are in `REALTIME_BENCHMARK_REPORT.md`. The 30-item scoped local
 matrix is **30 PASS / 0 FAIL / 0 BLOCKED / 0 NOT RUN** using accumulated live
 and isolated evidence. This is not public production readiness.
+
+## Log rotation recovery closure (2026-12-28)
+
+This addendum supersedes earlier statements about current Docker and browser
+availability for the rotation-fix scope. Full-platform limits above remain in
+force.
+
+| Check | Result | Evidence / boundary |
+|---|---|---|
+| Cowrie truncation/replacement recovery | PASS | A stale active cursor at 42,696 bytes was paired with a shorter 8,540-byte active log. The old snapshot was archived and replayed before the replacement; the cursor was not reset. |
+| Available rotated logs and collector restart | PASS | Six rotated container logs plus the preserved prior snapshot were copied to private local state. The 845,178-byte generation replayed through its cursor. After follower restart, 8/8 snapshot cursors matched source sizes and no potential gap was reported. |
+| Duplicate/retry safety | PASS | Adapter tests cover duplicate IDs across rotation, repeated snapshots, backend retry, malformed records, and collector restart during rotation. The existing API deduplicator remained enabled; cursor advancement still follows acceptance or confirmed duplicate. |
+| Sensor health | PASS | Authenticated status reported Cowrie, Zeek, and Suricata healthy. Cowrie retained seven historical pre-fix failure reports; successful recovery changed current status to healthy without erasing history. |
+| Genuine sensor-to-dashboard flow | PASS, controlled local | Three no-shell SSH sessions produced 15 newly accepted Cowrie events in a before/after event-ID check. Playwright observed fresh probe updates. Three source-timestamp-to-DOM samples measured 12,273 ms median and 19,300 ms nearest-rank p95; synchronized clocks are assumed. |
+| Browser/isolation | PASS | Five operational panels rendered with an authenticated session cookie; zero console errors, zero unexpected HTTP errors, and only loopback UI/API origins. Screenshots were written outside the repository. |
+| Ledger | PASS | Isolated operational ledger verified valid with 2,627 entries after controlled probes. |
+| Regression | PASS | Backend 450 passed, 0 failed, 0 skipped, 1 existing Starlette/httpx warning; frontend 32 passed; Vite production build succeeded. |
+
+The failure had two causes in the follower path: it replaced the active
+snapshot at the same pathname without replaying the previous generation, and
+Cowrie rotation discovery called `find`, which the hardened image does not
+contain. Recovery now archives the prior cursor/snapshot, enumerates filenames
+with Cowrie's bundled Python runtime, replays available archives before the
+active snapshot, and reports potential gaps explicitly. The first snapshot
+failures were persisted as failures rather than healthy heartbeats. No source
+logs, cursor archives, project databases, signing keys, or Docker volumes were
+deleted or reset.
+
+This verifies a controlled loopback environment and the sensor logs available
+on this host. It does not establish indefinite unattended operation,
+multi-machine deployment, real-world detection accuracy, or public production
+readiness.

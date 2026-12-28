@@ -136,12 +136,13 @@ def test_cursor_cannot_be_reused_for_another_sensor(tmp_path, monkeypatch):
         )
 
 
-def test_cursor_detects_same_path_same_size_log_replacement(tmp_path, monkeypatch):
+def test_cursor_recovers_same_path_same_size_rotation_and_preserves_old_cursor(tmp_path, monkeypatch):
     source = tmp_path / "conn.log"
     original = FIXTURE.read_bytes()
     source.write_bytes(original)
     cursor = tmp_path / "cursor.json"
-    monkeypatch.setattr(zeek_cli, "_post_event", lambda *_args: True)
+    sent_ids = []
+    monkeypatch.setattr(zeek_cli, "_post_event", lambda _url, _token, event: sent_ids.append(event.external_event_id) or True)
     zeek_cli.process_file(
         source, api_url="http://127.0.0.1:8000", token="test-token",
         sensor_id="zeek-lab-01", cursor_path=cursor,
@@ -150,11 +151,33 @@ def test_cursor_detects_same_path_same_size_log_replacement(tmp_path, monkeypatc
     replaced = original.replace(b"Cxyz123abc", b"Cxyz123abd", 1)
     assert len(replaced) == len(original)
     source.write_bytes(replaced)
-    with pytest.raises(ValueError, match="log identity changed"):
-        zeek_cli.process_file(
-            source, api_url="http://127.0.0.1:8000", token="test-token",
-            sensor_id="zeek-lab-01", cursor_path=cursor,
-        )
+    recovery = []
+    accepted, duplicates = zeek_cli.process_file(
+        source, api_url="http://127.0.0.1:8000", token="test-token",
+        sensor_id="zeek-lab-01", cursor_path=cursor, on_rotation=recovery.append,
+    )
+    assert accepted == 3
+    assert duplicates == 0
+    assert recovery[0]["reason"] == "source_prefix_changed"
+    assert recovery[0]["potential_unrecovered_gap"] is True
+    assert Path(recovery[0]["cursor_archive"]).exists()
+    assert len(sent_ids) == 6
+
+
+def test_zeek_cli_replays_rotated_file_before_active_file(tmp_path, monkeypatch, capsys):
+    rotated = tmp_path / "conn.log.1"
+    active = tmp_path / "conn.log"
+    rotated.write_bytes(FIXTURE.read_bytes())
+    active.write_bytes(FIXTURE.read_bytes())
+    monkeypatch.setenv("ZEEK_TEST_TOKEN", "test-token")
+    monkeypatch.setattr(zeek_cli, "_post_event", lambda *_args: True)
+    result = zeek_cli.main([
+        "--log-file", str(active), "--rotated-log-file", str(rotated),
+        "--api-url", "http://127.0.0.1:8000", "--sensor-id", "zeek-lab-01",
+        "--token-env", "ZEEK_TEST_TOKEN", "--cursor-file", str(tmp_path / "zeek.cursor.json"),
+    ])
+    assert result == 0
+    assert "New events accepted: 6" in capsys.readouterr().out
 
 
 def test_http_sender_targets_only_configured_ingestion_endpoint(monkeypatch):

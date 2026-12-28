@@ -288,3 +288,20 @@ untrusted/tampered rejection and peer restart recovery; a real loopback
 synthetic-decoy activation/health/interaction/rollback through the running
 operator API; and fresh isolated manager setup/start/health/ledger/stop on
 alternate loopback ports. The existing user-managed stack was left running.
+
+## Log-rotation fix regression (2026-12-28)
+
+After the shared cursor recovery and sensor ingestion-failure status changes,
+focused Cowrie, Zeek, Suricata, and telemetry tests reported **83 passed, 0
+failed, 1 Starlette/httpx deprecation warning**. The complete backend suite
+then ran from a fresh source-only copy with the Cowrie, Suricata, and Zeek
+fixtures verified before execution: **450 passed, 0 failed, 0 skipped, 1
+warning in 279.74s**. The warning is Starlette's existing `TestClient`/httpx
+deprecation. Frontend tests reported **32 passed, 0 failed, 0 skipped**. The
+Vite 6.4.5 build succeeded with `VITE_PUBLIC_DEMO=false` and
+`VITE_API_BASE_URL=http://127.0.0.1:8000/api/v1`; output went to `%TEMP%`.
+
+The PowerShell collector parsed successfully. Cowrie rotation enumeration
+also ran against the live hardened container, listing six rotated files using
+Cowrie's bundled Python runtime because `find` and `stat` are absent. No test
+copy included operational SQLite stores, keys, backups, or raw sensor logs.
