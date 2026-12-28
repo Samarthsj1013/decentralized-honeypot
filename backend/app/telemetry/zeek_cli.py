@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.events.models import TelemetryIngestRequest
+from app.telemetry.log_cursor import prepare_cursor
 from app.telemetry.zeek_conn import iter_zeek_tsv, parse_json_record
 
 
@@ -73,7 +74,7 @@ def _post_event(api_url: str, token: str, event: TelemetryIngestRequest) -> bool
 
 def process_file(
     log_path: Path, *, api_url: str, token: str, sensor_id: str, cursor_path: Path,
-    post_event=None,
+    post_event=None, on_rotation=None, prior_snapshot_recovered: bool = False,
 ) -> tuple[int, int]:
     """Forward new records and persist a restart-safe byte cursor."""
     post = post_event or _post_event
@@ -88,30 +89,16 @@ def process_file(
         "prefix_length": prefix_length,
         "prefix_sha256": _prefix_sha256(resolved, prefix_length),
     }
-    if cursor_path.exists():
-        try:
-            stored = json.loads(cursor_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raise ValueError("cursor file is unreadable; inspect it before continuing") from None
-        if (
-            not isinstance(stored, dict)
-            or stored.get("path") != str(resolved)
-            or stored.get("api_url") != api_url.rstrip("/")
-            or stored.get("sensor_id") != sensor_id
-        ):
-            raise ValueError("cursor belongs to a different log file, API, or sensor")
-        cursor.update(stored)
-    try:
-        offset = int(cursor["offset"])
-    except (KeyError, TypeError, ValueError):
-        raise ValueError("cursor offset is invalid") from None
-    if offset < 0 or offset > size:
-        raise ValueError("log is shorter than the saved cursor; use a new cursor after verifying rotation")
-    stored_prefix_length = cursor.get("prefix_length")
-    if type(stored_prefix_length) is not int or not 0 <= stored_prefix_length <= 4096:
-        raise ValueError("cursor log identity is invalid; inspect the cursor before continuing")
-    if cursor.get("prefix_sha256") != _prefix_sha256(resolved, stored_prefix_length):
-        raise ValueError("log identity changed; inspect rotation and use a new cursor")
+    cursor, recovery = prepare_cursor(
+        cursor_path, cursor, file_size=size, prefix_length=prefix_length,
+        prefix_sha256=_prefix_sha256(resolved, prefix_length),
+        prefix_reader=lambda length: _prefix_sha256(resolved, length),
+        identity_fields=("path", "api_url", "sensor_id"),
+        prior_snapshot_recovered=prior_snapshot_recovered,
+    )
+    if recovery and on_rotation:
+        on_rotation(recovery)
+    offset = cursor["offset"]
     sent = duplicates = 0
     with resolved.open("r", encoding="utf-8", errors="strict", newline="") as handle:
         handle.seek(offset)
@@ -195,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sensor-id", required=True)
     parser.add_argument("--token-env", required=True, help="Environment variable holding the bearer token")
     parser.add_argument("--cursor-file", type=Path, help="Restart cursor (defaults beside the log)")
+    parser.add_argument("--rotated-log-file", action="append", type=Path, default=[], help="Immutable rotated log to replay before the active log")
+    parser.add_argument("--prior-snapshot-recovered", action="store_true", help="A preserved previous snapshot is included for replay")
     args = parser.parse_args(argv)
     try:
         _validated_api_url(args.api_url)
@@ -204,11 +193,26 @@ def main(argv: list[str] | None = None) -> int:
     if not token:
         parser.error(f"environment variable {args.token_env!r} is not set")
     cursor = args.cursor_file or args.log_file.with_name(args.log_file.name + ".cursor.json")
+    sent = duplicates = 0
     try:
-        sent, duplicates = process_file(
-            args.log_file, api_url=args.api_url, token=token,
-            sensor_id=args.sensor_id, cursor_path=cursor,
-        )
+        for source in [*args.rotated_log_file, args.log_file]:
+            if source.resolve() == args.log_file.resolve():
+                source_cursor = cursor
+                recovered = args.prior_snapshot_recovered
+            else:
+                digest = hashlib.sha256(str(source.resolve()).encode("utf-8")).hexdigest()[:16]
+                source_cursor = cursor.with_name(f"{cursor.name}.rotated-{digest}")
+                recovered = False
+            current_sent, current_duplicates = process_file(
+                source, api_url=args.api_url, token=token,
+                sensor_id=args.sensor_id, cursor_path=source_cursor,
+                prior_snapshot_recovered=recovered,
+                on_rotation=lambda item: print(
+                    json.dumps({"rotation_recovery": item}, sort_keys=True), file=sys.stderr
+                ),
+            )
+            sent += current_sent
+            duplicates += current_duplicates
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Zeek ingestion failed: {exc}", file=sys.stderr)
         return 1

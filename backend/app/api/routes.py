@@ -104,7 +104,7 @@ from app.strategy_sharing import (
 from app.telemetry.alerts import TelemetryAlertService
 from app.telemetry.live import LiveUpdateHub
 from app.telemetry.models import CowrieEventSummary, TelemetryAlert, TelemetryIngestResponse, cowrie_summary, live_summary
-from app.telemetry.sensors import SensorHeartbeat, SQLiteSensorHealthStorage
+from app.telemetry.sensors import SensorHeartbeat, SensorIngestionFailure, SQLiteSensorHealthStorage
 from app.telemetry.service import MAX_TELEMETRY_BODY_BYTES, TelemetryIngestionService
 
 router = APIRouter(prefix="/api/v1")
@@ -351,7 +351,7 @@ async def _bounded_sensor_body(request: Request) -> bytes:
     async for chunk in request.stream():
         size += len(chunk)
         if size > 1024:
-            raise HTTPException(413, "Sensor heartbeat body is too large")
+            raise HTTPException(413, "Sensor status body is too large")
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -491,6 +491,33 @@ async def telemetry_sensor_heartbeat(
         result = telemetry_sensor_storage.record_heartbeat(
             heartbeat.source_system,
             heartbeat.sensor_id,
+        )
+    except OverflowError:
+        raise HTTPException(429, "Sensor registry capacity reached") from None
+    live_update_hub.publish_sensor_update(result)
+    return result
+
+
+@router.post("/telemetry/sensors/ingestion-failure", tags=["Live Telemetry"])
+async def telemetry_sensor_ingestion_failure(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    """Persist a bounded failure code without treating it as a heartbeat."""
+    configured_token = os.getenv("HONEYPOT_TELEMETRY_INGEST_TOKEN", "")
+    supplied_token = _bearer_token(authorization)
+    if len(configured_token.encode("utf-8")) < 32:
+        raise HTTPException(503, "Sensor status reporting requires a configured telemetry token")
+    if supplied_token is None or not hmac.compare_digest(supplied_token, configured_token):
+        raise HTTPException(401, "A valid telemetry bearer token is required", headers={"WWW-Authenticate": "Bearer"})
+    raw = await _bounded_sensor_body(request)
+    try:
+        failure = SensorIngestionFailure.model_validate_json(raw)
+    except ValidationError:
+        raise HTTPException(422, "Sensor ingestion failure status is invalid") from None
+    try:
+        result = telemetry_sensor_storage.record_ingestion_failure(
+            failure.source_system, failure.sensor_id, failure.error_code
         )
     except OverflowError:
         raise HTTPException(429, "Sensor registry capacity reached") from None

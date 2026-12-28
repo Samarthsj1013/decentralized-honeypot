@@ -312,11 +312,15 @@ malformed records are reported by byte offset without printing their contents,
 and the cursor remains before them so they are not silently discarded.
 
 The cursor is tied to the resolved input path, configured API URL, and sensor
-ID. Use a separate cursor for each rotated log file. A file shorter than its
-saved cursor is rejected; create a new cursor after verifying a rotation or
-truncation. If a file is replaced in place with a file at least as large as the
-old one, the adapter cannot reliably identify that replacement, so operators
-must rotate the cursor with the file. The adapter is passive: it does not
+ID. Use a separate cursor for each rotated log file. If truncation or a prefix
+change indicates a new generation, the adapter preserves the old cursor,
+starts the new generation at byte zero, and reports whether an unknown data
+gap is possible. Supply available archived logs with repeated
+`--rotated-log-file` options so they are replayed before the active file;
+backend event deduplication makes confirmed replays idempotent. The local
+PowerShell follower preserves snapshots before replacement and discovers
+available Cowrie, Zeek, and Suricata rotations. Do not remove cursor or
+snapshot archives until any reported gap is reviewed. The adapter is passive: it does not
 install/manage Suricata, follow the file continuously, execute EVE content, or
 perform network enforcement. Unknown event types retain only their type name.
 
@@ -1466,3 +1470,19 @@ dashboard screenshots are kept outside the repository at
 artifacts. The operational project remains a local prototype: it has no WAN
 consensus, real-world labeled classifier validation, automatic policy
 enforcement, or public operational API deployment.
+
+### Cowrie log-rotation recovery verification (2026-12-28)
+
+The follower now archives the prior cursor and replaced snapshot, replays
+available Cowrie rotations before the active snapshot, and reports potential
+gaps when old bytes could not be recovered. Cowrie rotation listing uses the
+Python runtime bundled in the hardened container (which has no `find`/`stat`).
+In controlled local verification, all eight Cowrie snapshot cursors caught up
+with no reported gap; three no-shell SSH sessions yielded 15 new accepted
+Cowrie events. Authenticated Playwright observed fresh dashboard updates using
+loopback-only UI/API origins. Cowrie, Zeek, and Suricata status was healthy and
+the ledger verified valid with 2,627 entries. The full backend suite passed
+450 tests, the frontend suite passed 32, and a temporary-output production
+build succeeded. See the real-time deployment, test, and acceptance reports
+for measured details and limits. This is controlled loopback evidence, not a
+public deployment or production-readiness claim.

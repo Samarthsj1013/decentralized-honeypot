@@ -98,27 +98,97 @@ function Send-SensorHeartbeat([string]$Name, [string]$SensorId) {
         Write-Warning "heartbeat source=$Name sensor=$SensorId unavailable; the persistent event cursor is unchanged"
     }
 }
-function Save-ContainerSnapshot([string]$Container,[string]$Inside,[string]$Destination) {
+function Send-SensorIngestionFailure([string]$Name,[string]$SensorId,[string]$ErrorCode) {
+    try {
+        $body=@{source_system=$Name;sensor_id=$SensorId;status='failed';error_code=$ErrorCode}|ConvertTo-Json -Compress
+        Invoke-RestMethod -Method Post -Uri "$($ApiUrl.TrimEnd('/'))/api/v1/telemetry/sensors/ingestion-failure" `
+            -Headers @{Authorization="Bearer $token"} -ContentType 'application/json' -Body $body -TimeoutSec 5 | Out-Null
+        Write-Warning "ingestion source=$Name sensor=$SensorId status=failed code=$ErrorCode"
+    } catch {
+        Write-Warning "ingestion failure status unavailable for source=$Name sensor=$SensorId; no raw event content was sent"
+    }
+}
+function Get-FilePrefixHash([string]$Path,[int]$Length) {
+    $stream=[IO.File]::OpenRead($Path)
+    try {
+        $buffer=New-Object byte[] $Length
+        $read=$stream.Read($buffer,0,$Length)
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try { return ([BitConverter]::ToString($sha.ComputeHash($buffer,0,$read))).Replace('-','').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
+function Save-ContainerSnapshot([string]$Container,[string]$Inside,[string]$Destination,[string]$ArchiveDirectory) {
     $directory=Split-Path -Parent $Destination
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
     $staging=Join-Path $directory ('.snapshot-'+[guid]::NewGuid().ToString('N'))
+    $preserved=$null
     try {
         $null=& docker cp "${Container}:$Inside" $staging 2>&1
         if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $staging -PathType Leaf)){throw 'container sensor log not ready'}
+        if(Test-Path -LiteralPath $Destination -PathType Leaf){
+            $oldSize=(Get-Item -LiteralPath $Destination).Length
+            $newSize=(Get-Item -LiteralPath $staging).Length
+            $prefixLength=[Math]::Min($oldSize,4096)
+            $samePrefix=$newSize -ge $prefixLength -and (Get-FilePrefixHash $Destination $prefixLength) -eq (Get-FilePrefixHash $staging $prefixLength)
+            if(-not $samePrefix){
+                New-Item -ItemType Directory -Path $ArchiveDirectory -Force | Out-Null
+                $stamp=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ')
+                $preserved=Join-Path $ArchiveDirectory (([IO.Path]::GetFileNameWithoutExtension($Destination))+'.snapshot-'+$stamp+'-'+[guid]::NewGuid().ToString('N')+'.json')
+                Copy-Item -LiteralPath $Destination -Destination $preserved
+                Write-Warning "Preserved replaced sensor snapshot for replay: $preserved"
+            }
+        }
         Move-Item -LiteralPath $staging -Destination $Destination -Force
+        return $preserved
     } catch {
         if(Test-Path -LiteralPath $staging){Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue}
         throw
     }
 }
-function Get-LatestZeekLogPath([string]$Container,[string]$FallbackPath) {
+function Get-CowrieRotatedLogPaths([string]$Container,[string]$CurrentPath) {
+    if($CurrentPath -notmatch '^/[A-Za-z0-9_./-]+/cowrie\.json$' -or $CurrentPath.Contains('/../')){
+        throw 'Cowrie log path is outside the supported bounded file pattern.'
+    }
+    $directory=[IO.Path]::GetDirectoryName($CurrentPath.Replace('/','\')).Replace('\','/')
+    # The hardened Cowrie image does not include find/stat. Use its existing
+    # isolated Python runtime only for a bounded directory listing; no log
+    # contents are opened or interpreted here.
+    $listingCode="import os,sys; d=sys.argv[1]; p='cowrie.json.'; [print(os.path.join(d,e.name)) for e in os.scandir(d) if e.name.startswith(p) and e.is_file(follow_symlinks=False)]"
+    $paths=@(& docker exec $Container /cowrie/cowrie-env/bin/python3 -c $listingCode $directory 2>$null)
+    if($LASTEXITCODE -ne 0){throw 'Could not enumerate Cowrie rotated logs; refusing to replace the active snapshot.'}
+    $prefix=$directory.TrimEnd('/')+'/cowrie.json.'
+    return @($paths | Where-Object { $_.StartsWith($prefix,[StringComparison]::Ordinal) -and $_ -match '^/[A-Za-z0-9_./-]+$' -and -not $_.Contains('/../') } | Sort-Object)
+}
+function Get-AdjacentRotatedLogPaths([string]$Container,[string]$CurrentPath) {
+    if($CurrentPath -notmatch '^/[A-Za-z0-9_./-]+$' -or $CurrentPath.Contains('/../')){
+        throw 'Sensor log path is outside the supported bounded file pattern.'
+    }
+    $directory=$CurrentPath.Substring(0,$CurrentPath.LastIndexOf('/'))
+    $name=$CurrentPath.Substring($CurrentPath.LastIndexOf('/')+1)
+    $paths=@(& docker exec $Container find $directory -maxdepth 1 -type f -name ($name+'.*') -print 2>$null)
+    if($LASTEXITCODE -ne 0){throw 'Could not enumerate rotated sensor logs; refusing to replace the active snapshot.'}
+    $prefix=$directory.TrimEnd('/')+'/'+$name+'.'
+    return @($paths | Where-Object { $_.StartsWith($prefix,[StringComparison]::Ordinal) -and $_ -match '^/[A-Za-z0-9_./-]+$' -and -not $_.Contains('/../') } | Sort-Object)
+}
+function Save-RotatedContainerLogs([string]$Container,[string[]]$RemotePaths,[string]$DestinationDirectory,[string]$NamePrefix,[string]$Extension,[string]$ArchiveDirectory) {
+    New-Item -ItemType Directory -Path $DestinationDirectory -Force | Out-Null
+    foreach($remotePath in $RemotePaths){
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try { $key=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($remotePath)))).Replace('-','').Substring(0,16).ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        $destination=Join-Path $DestinationDirectory ($NamePrefix+'-'+$key+'.snapshot.'+$Extension)
+        $null=Save-ContainerSnapshot $Container $remotePath $destination $ArchiveDirectory
+    }
+}
+function Get-ZeekLogPaths([string]$Container,[string]$FallbackPath) {
     $paths=@(& docker exec $Container find /logs -mindepth 2 -maxdepth 2 -type f -name conn.log 2>$null)
     if($LASTEXITCODE -eq 0){
-        $latest=@($paths|Where-Object {$_ -match '^/logs/run-[0-9]{8}T[0-9]{6}Z/conn\.log$'}|Sort-Object -Descending|Select-Object -First 1)
-        if($latest.Count -gt 0){return [string]$latest[0]}
+        $valid=@($paths|Where-Object {$_ -match '^/logs/run-[0-9]{8}T[0-9]{6}Z/conn\.log$'}|Sort-Object)
+        if($valid.Count -gt 0){return $valid}
     }
     # Backward-compatible fallback for the first sensor layout.
-    return $FallbackPath
+    return @($FallbackPath)
 }
 
 Write-Host "Local sensor forwarding active; API=$($parsedApi.GetLeftPart('Authority')); data=$dataPath; Ctrl+C stops this collector."
@@ -127,52 +197,74 @@ try {
         foreach ($source in $sources) {
             $logPath = $source.log
             $cursorPath = Join-Path $dataPath $source.cursor
+            $recoveryFiles = @()
+            $priorSnapshotRecovered = $false
             if (-not [string]::IsNullOrWhiteSpace($source.container)) {
                 $relativeLog=if($source.name -eq 'zeek'){'zeek\conn.log'}else{'suricata\eve.json'}
                 $logPath=Join-Path $dataPath $relativeLog
                 $containerLog=$source.inside
-                if($source.name -eq 'zeek'){
-                    $containerLog=Get-LatestZeekLogPath $source.container $source.inside
-                    if($containerLog -match '^/logs/(run-[0-9]{8}T[0-9]{6}Z)/conn\.log$'){$cursorPath=Join-Path $dataPath ("zeek-"+$Matches[1]+'.cursor.json')}
+                $recoveryDirectory=Join-Path $dataPath ($source.name+'-recovery')
+                $rotatedDirectory=Join-Path $dataPath ($source.name+'-rotated')
+                $preserved=$null
+                try {
+                    if($source.name -eq 'zeek'){
+                        $zeekPaths=@(Get-ZeekLogPaths $source.container $source.inside)
+                        if($zeekPaths.Count -gt 1){
+                            $older=@($zeekPaths[0..($zeekPaths.Count-2)])
+                            Save-RotatedContainerLogs -Container $source.container -RemotePaths $older -DestinationDirectory $rotatedDirectory -NamePrefix 'zeek-run' -Extension 'log' -ArchiveDirectory $recoveryDirectory
+                        }
+                        $containerLog=[string]$zeekPaths[-1]
+                        if($containerLog -match '^/logs/(run-[0-9]{8}T[0-9]{6}Z)/conn\.log$'){$cursorPath=Join-Path $dataPath ("zeek-"+$Matches[1]+'.cursor.json')}
+                    } elseif($source.name -eq 'suricata') {
+                        $suricataRotations=@(Get-AdjacentRotatedLogPaths $source.container $source.inside)
+                        Save-RotatedContainerLogs -Container $source.container -RemotePaths $suricataRotations -DestinationDirectory $rotatedDirectory -NamePrefix 'suricata-eve' -Extension 'json' -ArchiveDirectory $recoveryDirectory
+                    }
+                    $preserved=Save-ContainerSnapshot $source.container $containerLog $logPath $recoveryDirectory
+                    foreach($folder in @($recoveryDirectory,$rotatedDirectory)){
+                        if(Test-Path -LiteralPath $folder -PathType Container){
+                            $recoveryFiles += @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Extension -in @('.json','.log') } | Sort-Object Name | ForEach-Object { $_.FullName })
+                        }
+                    }
+                    $priorSnapshotRecovered=$null -ne $preserved
                 }
-                try { Save-ContainerSnapshot $source.container $containerLog $logPath }
-                catch { Write-Warning "Sensor log snapshot unavailable for $($source.name); its cursor is unchanged."; continue }
+                catch {
+                    Write-Warning "Sensor log snapshot unavailable for $($source.name); its cursor is unchanged."
+                    Send-SensorIngestionFailure $source.name $source.id 'source_snapshot_unavailable'
+                    continue
+                }
             }
             if ($source.name -eq 'cowrie') {
                 $logPath = Join-Path $dataPath 'cowrie.json'
-                # A unique staging name avoids deleting or reusing any previous
-                # snapshot if a prior collector was interrupted.
-                $nextPath = Join-Path $dataPath ('cowrie.' + [guid]::NewGuid().ToString('N') + '.next.json')
-                $copySucceeded = $false
                 try {
-                    $null = & docker cp "${CowrieContainer}:$CowrieLogPath" $nextPath 2>&1
-                    $copySucceeded = $LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $nextPath -PathType Leaf)
-                } catch {
-                    $copySucceeded = $false
-                }
-                if (-not $copySucceeded) {
-                    Write-Warning 'Cowrie log snapshot unavailable; retrying without changing its cursor.'
-                    if (Test-Path -LiteralPath $nextPath -PathType Leaf) {
-                        Remove-Item -LiteralPath $nextPath -Force -ErrorAction SilentlyContinue
+                    $rotatedDirectory=Join-Path $dataPath 'cowrie-rotated'
+                    New-Item -ItemType Directory -Path $rotatedDirectory -Force | Out-Null
+                    $sourceRotations=@(Get-CowrieRotatedLogPaths $CowrieContainer $CowrieLogPath)
+                    $rotationRecovery=Join-Path $dataPath 'cowrie-recovery'
+                    Save-RotatedContainerLogs -Container $CowrieContainer -RemotePaths $sourceRotations -DestinationDirectory $rotatedDirectory -NamePrefix 'cowrie-log' -Extension 'json' -ArchiveDirectory $rotationRecovery
+                    $preserved=Save-ContainerSnapshot $CowrieContainer $CowrieLogPath $logPath (Join-Path $dataPath 'cowrie-recovery')
+                    $recoveryFiles=@()
+                    foreach($folder in @((Join-Path $dataPath 'cowrie-recovery'),$rotatedDirectory)){
+                        if(Test-Path -LiteralPath $folder -PathType Container){
+                            $recoveryFiles += @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Extension -eq '.json' } | Sort-Object Name | ForEach-Object { $_.FullName })
+                        }
                     }
-                    continue
-                }
-                try {
-                    Move-Item -LiteralPath $nextPath -Destination $logPath -Force
+                    $priorSnapshotRecovered=$null -ne $preserved
                 } catch {
-                    Write-Warning 'Cowrie snapshot could not be installed; retrying without changing its cursor.'
-                    if (Test-Path -LiteralPath $nextPath -PathType Leaf) {
-                        Remove-Item -LiteralPath $nextPath -Force -ErrorAction SilentlyContinue
-                    }
+                    Write-Warning "Cowrie snapshot or rotation archive unavailable; refusing to replace/advance its cursor: $($_.Exception.GetType().Name)"
+                    Send-SensorIngestionFailure 'cowrie' $source.id 'source_snapshot_unavailable'
                     continue
                 }
             }
             if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) {
                 Write-Warning "Sensor log not available for $($source.name); it will be retried."
+                Send-SensorIngestionFailure $source.name $source.id 'source_snapshot_unavailable'
                 continue
             }
             $arguments = @('-m', $source.module, '--log-file', $logPath, '--api-url', $ApiUrl,
                 '--sensor-id', $source.id, '--token-env', $envName, '--cursor-file', $cursorPath)
+            foreach($recoveryFile in $recoveryFiles){$arguments += @('--rotated-log-file',$recoveryFile)}
+            if($priorSnapshotRecovered){$arguments += '--prior-snapshot-recovered'}
+            if($source.name -eq 'cowrie'){$arguments += '--skip-heartbeat'}
             if ($source.name -eq 'cowrie' -and $CowrieStartAtEnd -and -not (Test-Path -LiteralPath $cursorPath)) {
                 $arguments += '--start-at-end'
             }
@@ -192,6 +284,8 @@ try {
             if ($output) { $output | ForEach-Object { Write-Host "[$($source.name)] $_" } }
             if ($exitCode -ne 0) {
                 Write-Warning "Adapter $($source.name) returned $exitCode. Cursor-based retry remains enabled; inspect any malformed-record error before repairing source logs."
+                $failureCode=if($exitCode -eq 3){'backend_unavailable'}else{'adapter_failure'}
+                Send-SensorIngestionFailure $source.name $source.id $failureCode
             } else {
                 Send-SensorHeartbeat $source.name $source.id
             }

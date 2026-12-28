@@ -120,10 +120,24 @@ $env:HONEYPOT_TELEMETRY_INGEST_TOKEN = (Get-Content -LiteralPath $ingestFile -Ra
 ```
 
 `-CowrieStartAtEnd` creates a fresh cursor and skips existing Cowrie log
-records. Zeek/Suricata adapters process from their stored cursor and do not
-have a start-at-end option; use reviewed fresh/rotated files or preserve their
-existing cursors to avoid replay. On truncation/prefix change, an adapter stops
-and preserves its cursor; inspect the rotation before choosing a new cursor.
+records. On a size/prefix change, each adapter archives the old cursor and
+starts a new generation at byte zero. It emits a recovery record containing
+the previous confirmed offset, archive path, cause, and whether an old-data
+gap is possible. A direct CLI replacement without an available prior snapshot
+is explicitly marked as a potential unknown gap; the old cursor is retained.
+Malformed records and API failures still stop at the failing record without
+advancing past it.
+
+The local follower copies the active snapshot to a unique staging file, keeps
+the prior snapshot before replacing it, discovers adjacent Cowrie/Suricata
+rotations and all available dated Zeek connection logs, and replays archived
+files before the active snapshot. Each archived path has a separate persistent
+cursor. Exact replays are handled by the existing backend event deduplication.
+If enumeration or copying fails, the follower does not replace the active
+snapshot. Its authenticated sensor status reports a bounded failure code
+separately from the last successful heartbeat; it never sends raw log content
+in status reports. Keep the private `%LOCALAPPDATA%\DAHIN\Telemetry` recovery
+directories and cursor archives until any reported potential gap is resolved.
 Do not delete a cursor to hide an ingestion error. `run-local-sensors.ps1`
 never starts packet capture, scans networks, or executes log contents.
 
@@ -464,3 +478,38 @@ confirmed duplicates; CPU/RSS and latency results are in
 `REALTIME_BENCHMARK_REPORT.md`. Do not use the benchmark to claim production
 capacity. Shutdown remains the manager `stop` command; it stops only tracked
 services and retains logs, cursors, databases, keys, and Docker volumes.
+
+## Cowrie rotation recovery verification (2026-12-28)
+
+The follower now preserves a replaced active snapshot before installing its
+replacement, and replays preserved/rotated files before the new active
+snapshot. The initial implementation attempted `docker exec find`; the
+hardened Cowrie image has no `find` or `stat` executable, so snapshot
+acquisition failed despite a healthy sensor and Docker Engine. The corrected
+enumerator uses the Python runtime already present in the container for a
+bounded direct-child filename listing; log contents are not executed.
+
+In this local state, an active Cowrie snapshot/cursor was 42,696 bytes while
+the current active sensor log was 8,540 bytes. The old snapshot was preserved,
+six available rotated generations were retained, and the 845,178-byte
+generation was replayed. The active snapshot plus seven archived snapshots
+later had 8/8 cursors caught up to their source sizes, with no potential
+unrecovered gap reported. After collector restart, the same persistent cursors
+resumed. No original cursor, raw log, database, key, or Docker volume was
+deleted or reset.
+
+A controlled three-session, no-shell Cowrie probe produced 15 newly accepted
+events in a before/after API event-ID comparison. An authenticated Playwright
+run observed fresh Cowrie updates in the dashboard after the archived backlog
+drained: telemetry, sensor, Cowrie, incident, and profile panels rendered;
+there were zero console errors and only loopback UI/API request origins. Three
+source-timestamp-to-dashboard samples had a 12,273 ms median and 19,300 ms
+nearest-rank p95. This includes follower and UI polling, assumes synchronized
+local clocks, and is not an SLO.
+
+All three sensor containers were running and authenticated sensor state
+reported Cowrie, Zeek, and Suricata ingestion healthy. The isolated ledger was
+valid with 2,627 entries after controlled probes. Cowrie retained seven
+historical failure reports from the pre-fix attempts; current ingestion was
+healthy. These are local loopback results, not WAN exposure, unattended
+supervision, detection-quality, or production-readiness evidence.

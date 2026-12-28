@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.events.models import TelemetryIngestRequest
+from app.telemetry.log_cursor import prepare_cursor
 from app.telemetry.suricata import MAX_EVE_LINE_BYTES, SuricataRecordError, parse_eve_record
 
 
@@ -28,6 +29,7 @@ class SuricataRunSummary:
     error: str | None = None
     failed_offset: int | None = None
     event_types: dict[str, int] = field(default_factory=dict)
+    rotation_recovery: dict[str, Any] | None = None
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -87,6 +89,7 @@ def process_file(
     cursor_path: Path,
     dry_run: bool = False,
     post_event=None,
+    prior_snapshot_recovered: bool = False,
 ) -> SuricataRunSummary:
     """Process complete EVE lines, checkpointing only accepted/duplicate events.
 
@@ -97,36 +100,18 @@ def process_file(
     resolved = log_path.resolve()
     file_size = resolved.stat().st_size
     prefix_length = min(file_size, 4096)
-    cursor = _initial_cursor(resolved, api_url, sensor_id)
-    cursor["prefix_length"] = prefix_length
-    cursor["prefix_sha256"] = _prefix_sha256(resolved, prefix_length)
-    if cursor_path.exists():
-        try:
-            stored = json.loads(cursor_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raise ValueError("cursor file is unreadable; inspect it before continuing") from None
-        if (
-            not isinstance(stored, dict)
-            or stored.get("version") != 1
-            or stored.get("path") != cursor["path"]
-            or stored.get("api_url") != cursor["api_url"]
-            or stored.get("sensor_id") != sensor_id
-        ):
-            raise ValueError("cursor belongs to a different log file, API, or sensor")
-        cursor.update(stored)
-    try:
-        offset = int(cursor["offset"])
-    except (KeyError, TypeError, ValueError):
-        raise ValueError("cursor offset is invalid") from None
-    if offset < 0 or offset > file_size:
-        raise ValueError("log is shorter than the saved cursor; use a new cursor for a rotated or truncated file")
-    stored_prefix_length = cursor.get("prefix_length")
-    if type(stored_prefix_length) is not int or not 0 <= stored_prefix_length <= 4096:
-        raise ValueError("cursor log identity is invalid; inspect the cursor before continuing")
-    if cursor.get("prefix_sha256") != _prefix_sha256(resolved, stored_prefix_length):
-        raise ValueError("log identity changed; inspect rotation and use a new cursor")
+    initial = _initial_cursor(resolved, api_url, sensor_id)
+    cursor, recovery = prepare_cursor(
+        cursor_path, initial, file_size=file_size, prefix_length=prefix_length,
+        prefix_sha256=_prefix_sha256(resolved, prefix_length),
+        prefix_reader=lambda length: _prefix_sha256(resolved, length),
+        identity_fields=("version", "path", "api_url", "sensor_id"),
+        dry_run=dry_run,
+        prior_snapshot_recovered=prior_snapshot_recovered,
+    )
+    offset = cursor["offset"]
 
-    summary = SuricataRunSummary(dry_run=dry_run)
+    summary = SuricataRunSummary(dry_run=dry_run, rotation_recovery=recovery)
     post = post_event or _post_event
     with resolved.open("rb") as handle:
         handle.seek(offset)
@@ -195,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sensor-id", required=True)
     parser.add_argument("--token-env", required=True, help="Environment variable containing the bearer token")
     parser.add_argument("--cursor-file", type=Path, help="Restart cursor; defaults beside the EVE log")
+    parser.add_argument("--rotated-log-file", action="append", type=Path, default=[], help="Immutable rotated EVE log to replay before the active log")
+    parser.add_argument("--prior-snapshot-recovered", action="store_true", help="A preserved previous snapshot is included for replay")
     parser.add_argument("--dry-run", action="store_true", help="Parse and summarize without transmitting or checkpointing")
     args = parser.parse_args(argv)
     if not _validate_api_url(args.api_url):
@@ -204,14 +191,35 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"environment variable {args.token_env!r} is not set")
     cursor = args.cursor_file or args.log_file.with_name(args.log_file.name + ".cursor.json")
     try:
-        summary = process_file(
-            args.log_file,
-            api_url=args.api_url,
-            token=token,
-            sensor_id=args.sensor_id,
-            cursor_path=cursor,
-            dry_run=args.dry_run,
-        )
+        summary = SuricataRunSummary(dry_run=args.dry_run)
+        for source in [*args.rotated_log_file, args.log_file]:
+            if source.resolve() == args.log_file.resolve():
+                source_cursor = cursor
+                recovered = args.prior_snapshot_recovered
+            else:
+                digest = hashlib.sha256(str(source.resolve()).encode("utf-8")).hexdigest()[:16]
+                source_cursor = cursor.with_name(f"{cursor.name}.rotated-{digest}")
+                recovered = False
+            current = process_file(
+                source,
+                api_url=args.api_url,
+                token=token,
+                sensor_id=args.sensor_id,
+                cursor_path=source_cursor,
+                dry_run=args.dry_run,
+                prior_snapshot_recovered=recovered,
+            )
+            summary.records_read += current.records_read
+            summary.accepted += current.accepted
+            summary.duplicates += current.duplicates
+            summary.alert_events += current.alert_events
+            summary.event_types.update(current.event_types)
+            if current.rotation_recovery:
+                summary.rotation_recovery = current.rotation_recovery
+            if current.error:
+                summary.error = current.error
+                summary.failed_offset = current.failed_offset
+                break
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Suricata ingestion stopped: {exc}", file=sys.stderr)
         return 1
@@ -221,6 +229,8 @@ def main(argv: list[str] | None = None) -> int:
         f"duplicates: {summary.duplicates}; alert events: {summary.alert_events}; "
         f"event types: {json.dumps(summary.event_types, sort_keys=True)}"
     )
+    if summary.rotation_recovery:
+        print(f"Rotation recovery: {json.dumps(summary.rotation_recovery, sort_keys=True)}")
     if summary.error is not None:
         print(f"Suricata ingestion stopped: {summary.error}", file=sys.stderr)
         return 1

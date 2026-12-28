@@ -181,7 +181,7 @@ def test_incremental_cli_resumes_counts_duplicate_and_does_not_repost(tmp_path, 
     assert len(sent) == 7
 
 
-def test_cursor_detects_same_path_same_size_eve_log_replacement(tmp_path, monkeypatch):
+def test_cursor_recovers_same_path_same_size_eve_log_replacement(tmp_path, monkeypatch):
     log = tmp_path / "eve.json"
     original = FIXTURE.read_bytes()
     log.write_bytes(original)
@@ -195,11 +195,29 @@ def test_cursor_detects_same_path_same_size_eve_log_replacement(tmp_path, monkey
     replaced = original.replace(b"51514", b"51515", 1)
     assert len(replaced) == len(original)
     log.write_bytes(replaced)
-    with pytest.raises(ValueError, match="log identity changed"):
-        suricata_cli.process_file(
-            log, api_url="http://127.0.0.1:8000", token="test-token",
-            sensor_id="suricata-lab-01", cursor_path=cursor,
-        )
+    recovery = suricata_cli.process_file(
+        log, api_url="http://127.0.0.1:8000", token="test-token",
+        sensor_id="suricata-lab-01", cursor_path=cursor,
+    )
+    assert recovery.accepted == 7
+    assert recovery.rotation_recovery["reason"] == "source_prefix_changed"
+    assert recovery.rotation_recovery["potential_unrecovered_gap"] is True
+
+
+def test_suricata_cli_replays_rotated_file_before_active_file(tmp_path, monkeypatch, capsys):
+    rotated = tmp_path / "eve.json.1"
+    active = tmp_path / "eve.json"
+    rotated.write_bytes(FIXTURE.read_bytes())
+    active.write_bytes(FIXTURE.read_bytes())
+    monkeypatch.setenv("SURI_TEST_TOKEN", "test-token")
+    monkeypatch.setattr(suricata_cli, "_post_event", lambda *_args: True)
+    result = suricata_cli.main([
+        "--log-file", str(active), "--rotated-log-file", str(rotated),
+        "--api-url", "http://127.0.0.1:8000", "--sensor-id", "suricata-lab-01",
+        "--token-env", "SURI_TEST_TOKEN", "--cursor-file", str(tmp_path / "suricata.cursor.json"),
+    ])
+    assert result == 0
+    assert "Records processed: 14" in capsys.readouterr().out
 
 
 def test_api_failure_leaves_cursor_before_failed_record_for_retry(tmp_path, monkeypatch):
@@ -262,7 +280,7 @@ def test_dry_run_parses_without_network_or_cursor_mutation(tmp_path, monkeypatch
     assert not cursor.exists()
 
 
-def test_partial_tail_waits_and_truncation_is_rejected(tmp_path, monkeypatch):
+def test_partial_tail_waits_and_truncation_starts_a_reported_new_generation(tmp_path, monkeypatch):
     log = tmp_path / "eve.json"
     full_line = FIXTURE.read_bytes().splitlines(keepends=True)[0]
     log.write_bytes(full_line[:-1])
@@ -280,11 +298,16 @@ def test_partial_tail_waits_and_truncation_is_rejected(tmp_path, monkeypatch):
     )
     assert complete.accepted == 1
     log.write_bytes(b"{}\n")
-    with pytest.raises(ValueError, match="shorter than the saved cursor"):
-        suricata_cli.process_file(
-            log, api_url="http://127.0.0.1:8000", token="test-token",
-            sensor_id="sensor-1", cursor_path=cursor,
-        )
+    replaced = suricata_cli.process_file(
+        log, api_url="http://127.0.0.1:8000", token="test-token",
+        sensor_id="sensor-1", cursor_path=cursor,
+    )
+    assert replaced.rotation_recovery["reason"] in {
+        "source_shorter_than_confirmed_cursor", "source_prefix_changed"
+    }
+    assert replaced.rotation_recovery["potential_unrecovered_gap"] is True
+    assert replaced.error is not None
+    assert Path(replaced.rotation_recovery["cursor_archive"]).exists()
 
 
 def test_http_sender_uses_only_configured_url_and_rejects_redirects(monkeypatch):
